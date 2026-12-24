@@ -1,0 +1,56 @@
+# 昇腾 950DT 压测统一配置文件（轻量用户入口，未填项自动继承默认配置）
+# 用法：
+#   预览分组（只读，不改动集群）:
+#     python3 scripts/preview_topology.py -c config/bench-config.yaml --kubeconfig /path/to/kubeconfig
+#   一键下发压测:
+#     ./scripts/run_bench.sh -c config/bench-config.yaml --kubeconfig /path/to/kubeconfig
+
+# 留空自动生成 run-YYYYMMDD-HHMMSS
+run_id: ""
+
+# 报告输出目录（宿主机共享存储路径，如 SFS Turbo）
+output_dir: "/mnt/sfs_turbo/yace-reports"
+
+# 测试命名空间 & 镜像拉取密钥
+namespace: "default"
+image_pull_secret: "default-secret"
+
+# 执行测试项（默认 hccl + hixl，与 v3-1.xlsx 对齐；如需旧版 v2 单机/双机 D2H/H2D/D2D 可选填 bus）
+suites:
+  - hccl
+  - hixl
+
+# 节点列表来源：推荐单独维护一列 IP 的 nodes.txt，也可直接用下方 nodes 内联填写
+nodes_file: "nodes.txt"
+# nodes:
+#   - 10.223.32.215
+#   - 10.223.33.207
+
+# 拓扑与空闲检查（自动读取 K8s 标签完成 3 级分组）：
+#   volcano.sh/hypercluster         -> 参数面网络（RoCE）
+#   volcano.sh/hyperinstance-group  -> 超平面网络 L2（UB）
+#   volcano.sh/hypernode            -> 同柜超节点 L1（每柜 8 台）
+topology:
+  only_free_nodes: true
+
+# HCCL 压测选项
+hccl:
+  scales: [1, 2, 4, 8, 16]
+  extra_scales: []            # 默认关闭冗余 24/32 节点全 7 算子；如需加测可改为 [24, 32]
+  roce_switch: false          # false = UB 超平面(按 L2 分组); true = RoCE 参数面(按 hypercluster 分组)
+  high_bw_record_size: "8G"
+  low_lat_record_size: "1K"
+
+# 跨组全量节点 HCCL（>2 柜时在所有 2 柜组测完后，自动执行全节点全卡 7 算子 × 2 模式 = 14 用例，取代原 v3-1.xlsx 第 48-49 行）
+cluster_hccl:
+  enabled: true
+  operators: [alltoall, all_gather, all_reduce, broadcast, reduce_scatter, alltoallv, sendrecv]
+  modes: ["high_bw", "low_lat"]
+
+# HIXL 压测选项
+hixl:
+  transport: "ub"
+  cpu_bind: true              # true: 自动按容器内 npu-smi info -t topo + numactl 绑核; false: 不绑核
+  subsets: ["1node", "2node_intra", "2node_inter"]
+  sync_modes: ["sync", "async"]
+  async_batch_nums: [1, 2, 4]

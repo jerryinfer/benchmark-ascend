@@ -1,0 +1,55 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ascend950dt-bench-coordinator
+  namespace: default
+  labels:
+    app: ascend950dt-stress-bench
+    role: coordinator
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: ascend950dt-stress-bench
+        role: coordinator
+    spec:
+      serviceAccountName: ascend950dt-bench-sa
+      restartPolicy: Never
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: coordinator
+        image: swr.cn-north-12.myhuaweicloud.com/modelarts-ascend-brain/modelarts-brain-diagnosis-a5:20261123093145
+        imagePullPolicy: IfNotPresent
+        command:
+        - python3
+        - /etc/bench-scripts/coordinator.py
+        env:
+        - name: BENCH_CONFIG_PATH
+          value: /etc/bench-config/config.yaml
+        volumeMounts:
+        - name: bench-config
+          mountPath: /etc/bench-config
+          readOnly: true
+        - name: bench-scripts
+          mountPath: /etc/bench-scripts
+          readOnly: true
+        - name: shared-output
+          mountPath: /mnt/sfs_turbo/yace-reports
+      volumes:
+      - name: bench-config
+        configMap:
+          name: ascend950dt-bench-config
+      - name: bench-scripts
+        configMap:
+          name: ascend950dt-bench-scripts
+          defaultMode: 493
+      - name: shared-output
+        hostPath:
+          path: /mnt/sfs_turbo/yace-reports
+          type: DirectoryOrCreate
+      imagePullSecrets:
+      - name: default-secret

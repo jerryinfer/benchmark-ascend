@@ -1,0 +1,120 @@
+# Ascend 950DT K8s Stress Benchmark Configuration
+# Modify this ConfigMap (or pass overrides via scripts/render_yaml.py) and run:
+#   kubectl apply -f deploy/ascend950dt-stress-bench.yaml
+
+run_id: ""   # Leave empty to auto-generate run-YYYYMMDD-HHMMSS
+namespace: default
+image: "swr.cn-north-12.myhuaweicloud.com/modelarts-ascend-brain/modelarts-brain-diagnosis-a5:20261123093145"
+image_pull_secret: "default-secret"
+ssh_port: 38987
+npus_per_node: 8
+output_dir: "/mnt/sfs_turbo/yace-reports"
+worker_start_timeout: 600
+worker_ready_timeout: 900
+keep_workers_on_failure: false
+scripts_configmap_name: "ascend950dt-bench-scripts"
+
+# Suites to execute (default: hccl + hixl matching v3-1.xlsx; optional legacy v2 bus = D2H/H2D/D2D)
+suites:
+  - hccl
+  - hixl
+
+# External 1-column node list file (preferred) or inline nodes list
+nodes_file: ""
+nodes: []
+
+# Topology & node selection (3-level Volcano label auto-grouping)
+topology:
+  # mode:
+  #   auto  -> discover Ready Ascend950DT nodes (or filter to nodes_file/nodes if supplied)
+  #   nodes -> legacy alias for supplying nodes list
+  mode: auto
+  hypercluster_label: "volcano.sh/hypercluster"                # Same parameter-plane (RoCE) network
+  hyperinstance_group_label: "volcano.sh/hyperinstance-group"  # Same L2 super-plane (UB) network
+  hyperinstance_group_fallback_label: "network.scitix.ai/pod"
+  cabinet_label: "volcano.sh/hypernode"                        # Same L1 cabinet (8 nodes)
+  cabinet_fallback_label: "network.scitix.ai/unit"
+  hypercluster: ""       # Optional: filter by specific hypercluster ID
+  hyperinstance_group: "" # Optional: filter by specific L2 hyperinstance-group ID
+  superpod_id: ""        # Legacy alias for hyperinstance_group
+  cabinets: []           # Optional: filter by specific L1 hypernode/cabinet IDs
+  max_cabinets: 0        # 0 = all matching cabinets; e.g. 2, 4, 8, 16
+  chip_label: "node.kubernetes.io/npu.chip.name"
+  chip_value: "Ascend950DT"
+  npu_resource_name: "huawei.com/ascend-1980"
+  ub_resource_name: "huawei.com/ub_rdma"
+  only_free_nodes: true
+  nodes_file: ""         # Optional alias for top-level nodes_file
+  nodes: []              # Optional inline list of node IPs/names
+  # Optional manual cabinet->nodes override in K8s mode when nodes lack cabinet labels, e.g.:
+  # cabinet_nodes:
+  #   cab-00: ["10.x.x.1", "10.x.x.2"]
+  cabinet_nodes: {}
+
+# HCCL 2-cabinet (16-node) matrix settings
+hccl:
+  scales: [1, 2, 4, 8, 16]
+  extra_scales: []                  # Optional: set [24, 32] to run full 7 ops x 2 modes on all_nodes[:s]
+  modes: ["high_bw", "low_lat"]
+  operators:
+    - alltoall
+    - all_gather
+    - all_reduce
+    - broadcast
+    - reduce_scatter
+    - alltoallv
+    - sendrecv
+  begin_size: "1K"
+  end_size: "8G"
+  size_label: "1K~8GiB"
+  high_bw_record_size: "8G"         # High-bandwidth mode records 8G bandwidth + latency
+  low_lat_record_size: "1K"         # Low-latency mode records 1K bandwidth + latency
+  datatype: "fp32"
+  iters: 10
+  warmup_iters: 5
+  check: 0
+  buffsize: "8192"
+  exec_timeout: 450
+  connect_timeout: 450
+  case_timeout: 900
+  roce_switch: false                # false = UB hyper-plane; true = RoCE param-plane
+  high_bw_algo: "meshconcur"        # Set HCCL_ALGO for high bandwidth mode
+  high_bw_accelerator: "default"    # -a default
+  low_lat_accelerator: "ccu_ms"     # -a ccu_ms (HCCL_ALGO unset)
+  low_lat_fallback_accelerator: "ccu_sched"  # Auto-retry with ccu_sched if ccu_ms unsupported
+  inter_cabinet_parallel: true      # Set false to serialize inter-cabinet combos if link congestion occurs
+
+# Cluster-wide full-node HCCL (auto-triggered when total cabinets > 2, e.g. 64 nodes = 512 NPUs: all 7 ops x 2 modes = 14 cases)
+cluster_hccl:
+  enabled: true
+  force: false
+  operators:
+    - alltoall
+    - all_gather
+    - all_reduce
+    - broadcast
+    - reduce_scatter
+    - alltoallv
+    - sendrecv
+  modes: ["high_bw", "low_lat"]
+
+# HIXL point-to-point bandwidth settings (v3: sync + async batch_num=1,2,4)
+hixl:
+  transport: "ub"                   # ub | uboe | ub_rtp | roce
+  cpu_bind: true                    # true: bind each HIXL process via npu-smi info -t topo + numactl/taskset; false: run directly without core binding
+  subsets: ["1node", "2node_intra", "2node_inter"]
+  directions: ["D2rD", "rD2D", "D2rH", "rH2D", "H2rH", "rH2H", "H2rD", "rD2H"]
+  sync_modes: ["sync", "async"]
+  async_batch_nums: [1, 2, 4]
+  block_sizes: "16K,128K,512K,1M,4M,16M,64M,1G"
+  transfer_size: "1G"
+  buffer_size: "2G"
+  loops: 3
+  case_timeout: 300
+  inter_cabinet_parallel: true
+
+# Sheet1 bus bandwidth settings (D2H/H2D via ascend-dmi, D2D via hixl_comm_bench)
+bus:
+  transfer_size: "1G"
+  buffer_size: "2G"
+  loops: 3

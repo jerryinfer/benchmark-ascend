@@ -1,0 +1,4135 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ascend950dt-bench-sa
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ascend950dt-bench-role
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - nodes
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ''
+  resources:
+  - pods
+  - secrets
+  verbs:
+  - create
+  - update
+  - patch
+  - delete
+  - get
+  - list
+- apiGroups:
+  - ''
+  resources:
+  - pods/log
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ascend950dt-bench-rb
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ascend950dt-bench-role
+subjects:
+- kind: ServiceAccount
+  name: ascend950dt-bench-sa
+  namespace: default
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ascend950dt-bench-config
+  namespace: default
+data:
+  config.yaml: |
+    # Ascend 950DT K8s Stress Benchmark Configuration
+    # Modify this ConfigMap (or pass overrides via scripts/render_yaml.py) and run:
+    #   kubectl apply -f deploy/ascend950dt-stress-bench.yaml
+
+    run_id: ""   # Leave empty to auto-generate run-YYYYMMDD-HHMMSS
+    namespace: default
+    image: "swr.cn-north-12.myhuaweicloud.com/modelarts-ascend-brain/modelarts-brain-diagnosis-a5:20261123093145"
+    image_pull_secret: "default-secret"
+    ssh_port: 38987
+    npus_per_node: 8
+    output_dir: "/mnt/sfs_turbo/yace-reports"
+    worker_start_timeout: 600
+    worker_ready_timeout: 900
+    keep_workers_on_failure: false
+    scripts_configmap_name: "ascend950dt-bench-scripts"
+
+    # Suites to execute (default: hccl + hixl matching v3-1.xlsx; optional legacy v2 bus = D2H/H2D/D2D)
+    suites:
+      - hccl
+      - hixl
+
+    # External 1-column node list file (preferred) or inline nodes list
+    nodes_file: ""
+    nodes: []
+
+    # Topology & node selection (3-level Volcano label auto-grouping)
+    topology:
+      # mode:
+      #   auto  -> discover Ready Ascend950DT nodes (or filter to nodes_file/nodes if supplied)
+      #   nodes -> legacy alias for supplying nodes list
+      mode: auto
+      hypercluster_label: "volcano.sh/hypercluster"                # Same parameter-plane (RoCE) network
+      hyperinstance_group_label: "volcano.sh/hyperinstance-group"  # Same L2 super-plane (UB) network
+      hyperinstance_group_fallback_label: "network.scitix.ai/pod"
+      cabinet_label: "volcano.sh/hypernode"                        # Same L1 cabinet (8 nodes)
+      cabinet_fallback_label: "network.scitix.ai/unit"
+      hypercluster: ""       # Optional: filter by specific hypercluster ID
+      hyperinstance_group: "" # Optional: filter by specific L2 hyperinstance-group ID
+      superpod_id: ""        # Legacy alias for hyperinstance_group
+      cabinets: []           # Optional: filter by specific L1 hypernode/cabinet IDs
+      max_cabinets: 0        # 0 = all matching cabinets; e.g. 2, 4, 8, 16
+      chip_label: "node.kubernetes.io/npu.chip.name"
+      chip_value: "Ascend950DT"
+      npu_resource_name: "huawei.com/ascend-1980"
+      ub_resource_name: "huawei.com/ub_rdma"
+      only_free_nodes: true
+      nodes_file: ""         # Optional alias for top-level nodes_file
+      nodes: []              # Optional inline list of node IPs/names
+      # Optional manual cabinet->nodes override in K8s mode when nodes lack cabinet labels, e.g.:
+      # cabinet_nodes:
+      #   cab-00: ["10.x.x.1", "10.x.x.2"]
+      cabinet_nodes: {}
+
+    # HCCL 2-cabinet (16-node) matrix settings
+    hccl:
+      scales: [1, 2, 4, 8, 16]
+      extra_scales: []                  # Optional: set [24, 32] to run full 7 ops x 2 modes on all_nodes[:s]
+      modes: ["high_bw", "low_lat"]
+      operators:
+        - alltoall
+        - all_gather
+        - all_reduce
+        - broadcast
+        - reduce_scatter
+        - alltoallv
+        - sendrecv
+      begin_size: "1K"
+      end_size: "8G"
+      size_label: "1K~8GiB"
+      high_bw_record_size: "8G"         # High-bandwidth mode records 8G bandwidth + latency
+      low_lat_record_size: "1K"         # Low-latency mode records 1K bandwidth + latency
+      datatype: "fp32"
+      iters: 10
+      warmup_iters: 5
+      check: 0
+      buffsize: "8192"
+      exec_timeout: 450
+      connect_timeout: 450
+      case_timeout: 900
+      roce_switch: false                # false = UB hyper-plane; true = RoCE param-plane
+      high_bw_algo: "meshconcur"        # Set HCCL_ALGO for high bandwidth mode
+      high_bw_accelerator: "default"    # -a default
+      low_lat_accelerator: "ccu_ms"     # -a ccu_ms (HCCL_ALGO unset)
+      low_lat_fallback_accelerator: "ccu_sched"  # Auto-retry with ccu_sched if ccu_ms unsupported
+      inter_cabinet_parallel: true      # Set false to serialize inter-cabinet combos if link congestion occurs
+
+    # Cluster-wide full-node HCCL (auto-triggered when total cabinets > 2, e.g. 64 nodes = 512 NPUs: all 7 ops x 2 modes = 14 cases)
+    cluster_hccl:
+      enabled: true
+      force: false
+      operators:
+        - alltoall
+        - all_gather
+        - all_reduce
+        - broadcast
+        - reduce_scatter
+        - alltoallv
+        - sendrecv
+      modes: ["high_bw", "low_lat"]
+
+    # HIXL point-to-point bandwidth settings (v3: sync + async batch_num=1,2,4)
+    hixl:
+      transport: "ub"                   # ub | uboe | ub_rtp | roce
+      cpu_bind: true                    # true: bind each HIXL process via npu-smi info -t topo + numactl/taskset; false: run directly without core binding
+      subsets: ["1node", "2node_intra", "2node_inter"]
+      directions: ["D2rD", "rD2D", "D2rH", "rH2D", "H2rH", "rH2H", "H2rD", "rD2H"]
+      sync_modes: ["sync", "async"]
+      async_batch_nums: [1, 2, 4]
+      block_sizes: "16K,128K,512K,1M,4M,16M,64M,1G"
+      transfer_size: "1G"
+      buffer_size: "2G"
+      loops: 3
+      case_timeout: 300
+      inter_cabinet_parallel: true
+
+    # Sheet1 bus bandwidth settings (D2H/H2D via ascend-dmi, D2D via hixl_comm_bench)
+    bus:
+      transfer_size: "1G"
+      buffer_size: "2G"
+      loops: 3
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ascend950dt-bench-scripts
+  namespace: default
+data:
+  coordinator.py: |
+    #!/usr/bin/env python3
+    """Coordinator for Ascend 950DT K8s Stress Benchmark."""
+    import concurrent.futures
+    import datetime
+    import json
+    import os
+    import shlex
+    import subprocess
+    import sys
+    import tempfile
+    import threading
+    import time
+    import traceback
+    from collections import defaultdict
+    from typing import Any, Dict, List, Optional, Tuple
+
+    import yaml
+
+    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+    if SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, SCRIPT_DIR)
+
+    from k8s_client import K8sClient, build_worker_pod_spec
+    from matrix import (
+        BusCase,
+        GroupSpec,
+        HcclCombo,
+        HixlCase,
+        build_bus_cases,
+        build_cluster_hccl_combo,
+        build_extra_hccl_combos,
+        build_hccl_waves,
+        build_hixl_waves,
+        group_k8s_nodes_by_labels,
+        split_into_2cab_groups,
+    )
+    from parsers import (
+        load_nodes_file,
+        parse_ascend_dmi_bandwidth,
+        parse_hccl_output,
+        parse_hixl_output,
+        parse_nodes_text,
+        parse_npu_topo_affinity,
+        parse_size_bytes,
+    )
+    from report_generator import generate_reports
+
+    HIXL_BIN = "/opt/hixl_benchmark/hixl_benchmark_20261121/hixl/build/benchmarks/comm_benchmark/hixl_comm_bench"
+    HCCL_DIR = "/usr/local/Ascend/ascend-toolkit/latest/tools/hccl_test"
+
+    DIRECTION_MAP = {
+        "D2rD": ("device", "device", "write"),
+        "rD2D": ("device", "device", "read"),
+        "D2rH": ("device", "host", "write"),
+        "rH2D": ("device", "host", "read"),
+        "H2rH": ("host", "host", "write"),
+        "rH2H": ("host", "host", "read"),
+        "H2rD": ("host", "device", "write"),
+        "rD2H": ("host", "device", "read"),
+    }
+
+    _LOG_LOCK = threading.Lock()
+    _PORT_LOCK = threading.Lock()
+    _NEXT_HIXL_PORT = 17000
+
+
+    def log(msg: str) -> None:
+        with _LOG_LOCK:
+            print(f"[coord][{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+    def alloc_hixl_ports(count: int = 2) -> List[int]:
+        global _NEXT_HIXL_PORT
+        with _PORT_LOCK:
+            ports = list(range(_NEXT_HIXL_PORT, _NEXT_HIXL_PORT + count))
+            _NEXT_HIXL_PORT += count
+            if _NEXT_HIXL_PORT > 24000:
+                _NEXT_HIXL_PORT = 17000
+            return ports
+
+
+    def resolve_hixl_bind_prefix(dev_id: int, winfo: Dict[str, Any], cpu_bind_enabled: bool) -> str:
+        if not cpu_bind_enabled:
+            return ""
+        entry = (winfo.get("npu_topo") or {}).get(str(dev_id))
+        if not entry:
+            return ""
+        cpu_aff = str(entry.get("cpu_affinity") or "").strip()
+        if not cpu_aff:
+            return ""
+        numa_nodes = str(entry.get("numa_nodes") or "").strip()
+        if bool(winfo.get("numactl")):
+            if numa_nodes:
+                return f"numactl --physcpubind={cpu_aff} --membind={numa_nodes}"
+            return f"numactl --physcpubind={cpu_aff}"
+        return f"taskset -c {cpu_aff}"
+
+
+    def ensure_worker_npu_topo(
+        nodes: List[str],
+        worker_info: Dict[str, Dict[str, Any]],
+        ssh_port: int,
+        key_path: str,
+    ) -> None:
+        topo_cmd = (
+            'npu-smi info -t topo 2>/dev/null || true; '
+            'echo "===NUMA==="; '
+            '(numactl --hardware 2>/dev/null || '
+            'for d in /sys/devices/system/node/node[0-9]*; do '
+            '[ -f "$d/cpulist" ] && echo "$(basename "$d"):$(cat "$d/cpulist")"; '
+            'done)'
+        )
+        for node_name in nodes:
+            winfo = worker_info.setdefault(node_name, {})
+            if not winfo.get("npu_topo"):
+                rc, out, _ = run_ssh(node_name, topo_cmd, ssh_port, key_path, timeout=30)
+                if rc == 0 and "===NUMA===" in out:
+                    topo_part, numa_part = out.split("===NUMA===", 1)
+                    winfo["npu_topo"] = parse_npu_topo_affinity(topo_part, numa_part)
+            log(f"HIXL topo affinity {node_name}: {winfo.get('npu_topo') or {}}")
+
+
+    def run_ssh(
+        host: str,
+        cmd: str,
+        ssh_port: int,
+        key_path: str,
+        timeout: int = 600,
+    ) -> Tuple[int, str, str]:
+        ssh_cmd = [
+            "ssh",
+            "-i", key_path,
+            "-p", str(ssh_port),
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=15",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=5",
+            "-o", "BatchMode=yes",
+            f"root@{host}",
+            f"source /etc/bench_env.sh >/dev/null 2>&1 || true; {cmd}",
+        ]
+        try:
+            proc = subprocess.run(
+                ssh_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as e:
+            out = e.stdout.decode("utf-8", "ignore") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            err = e.stderr.decode("utf-8", "ignore") if isinstance(e.stderr, bytes) else (e.stderr or "")
+            return 124, out, f"SSH command timed out after {timeout}s\n{err}"
+
+
+    DEFAULT_CONFIG: Dict[str, Any] = {
+        "run_id": "",
+        "namespace": "default",
+        "image": "swr.cn-north-12.myhuaweicloud.com/modelarts-ascend-brain/modelarts-brain-diagnosis-a5:20261123093145",
+        "image_pull_secret": "default-secret",
+        "ssh_port": 38987,
+        "npus_per_node": 8,
+        "output_dir": "/mnt/sfs_turbo/yace-reports",
+        "worker_start_timeout": 600,
+        "worker_ready_timeout": 900,
+        "keep_workers_on_failure": False,
+        "scripts_configmap_name": "ascend950dt-bench-scripts",
+        "suites": ["hccl", "hixl"],
+        "nodes_file": "",
+        "nodes": [],
+        "topology": {
+            "mode": "auto",
+            "hypercluster_label": "volcano.sh/hypercluster",
+            "hyperinstance_group_label": "volcano.sh/hyperinstance-group",
+            "hyperinstance_group_fallback_label": "network.scitix.ai/pod",
+            "cabinet_label": "volcano.sh/hypernode",
+            "cabinet_fallback_label": "network.scitix.ai/unit",
+            "hypercluster": "",
+            "hyperinstance_group": "",
+            "superpod_id": "",
+            "cabinets": [],
+            "max_cabinets": 0,
+            "chip_label": "node.kubernetes.io/npu.chip.name",
+            "chip_value": "Ascend950DT",
+            "npu_resource_name": "huawei.com/ascend-1980",
+            "ub_resource_name": "huawei.com/ub_rdma",
+            "only_free_nodes": True,
+            "nodes_file": "",
+            "nodes": [],
+            "cabinet_nodes": {},
+        },
+        "hccl": {
+            "scales": [1, 2, 4, 8, 16],
+            "extra_scales": [],
+            "modes": ["high_bw", "low_lat"],
+            "operators": [
+                "alltoall", "all_gather", "all_reduce", "broadcast",
+                "reduce_scatter", "alltoallv", "sendrecv",
+            ],
+            "begin_size": "1K",
+            "end_size": "8G",
+            "size_label": "1K~8GiB",
+            "high_bw_record_size": "8G",
+            "low_lat_record_size": "1K",
+            "datatype": "fp32",
+            "iters": 10,
+            "warmup_iters": 5,
+            "check": 0,
+            "buffsize": "8192",
+            "exec_timeout": 450,
+            "connect_timeout": 450,
+            "case_timeout": 900,
+            "roce_switch": False,
+            "high_bw_algo": "meshconcur",
+            "high_bw_accelerator": "default",
+            "low_lat_accelerator": "ccu_ms",
+            "low_lat_fallback_accelerator": "ccu_sched",
+            "inter_cabinet_parallel": True,
+        },
+        "cluster_hccl": {
+            "enabled": True,
+            "force": False,
+            "operators": [
+                "alltoall", "all_gather", "all_reduce", "broadcast",
+                "reduce_scatter", "alltoallv", "sendrecv",
+            ],
+            "modes": ["high_bw", "low_lat"],
+        },
+        "hixl": {
+            "transport": "ub",
+            "cpu_bind": True,
+            "subsets": ["1node", "2node_intra", "2node_inter"],
+            "directions": ["D2rD", "rD2D", "D2rH", "rH2D", "H2rH", "rH2H", "H2rD", "rD2H"],
+            "sync_modes": ["sync", "async"],
+            "async_batch_nums": [1, 2, 4],
+            "block_sizes": "16K,128K,512K,1M,4M,16M,64M,1G",
+            "transfer_size": "1G",
+            "buffer_size": "2G",
+            "loops": 3,
+            "case_timeout": 300,
+            "inter_cabinet_parallel": True,
+        },
+        "bus": {
+            "transfer_size": "1G",
+            "buffer_size": "2G",
+            "loops": 3,
+        },
+    }
+
+
+    def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(base)
+        for k, v in (override or {}).items():
+            if isinstance(v, dict) and isinstance(out.get(k), dict):
+                out[k] = _deep_merge(out[k], v)
+            else:
+                out[k] = v
+        return out
+
+
+    def resolve_input_nodes(cfg: Dict[str, Any], cfg_path: str) -> List[str]:
+        """Load deduplicated target nodes from nodes_file (top-level or topology) and/or inline nodes."""
+        topo_cfg = cfg.get("topology", {}) or {}
+        nodes: List[str] = []
+        seen = set()
+
+        def _add(items: List[str]) -> None:
+            for it in items:
+                t = str(it).strip()
+                if t and t not in seen:
+                    seen.add(t)
+                    nodes.append(t)
+
+        nf = str(cfg.get("nodes_file") or topo_cfg.get("nodes_file") or "").strip()
+        if nf:
+            candidates = [nf]
+            if not os.path.isabs(nf) and cfg_path:
+                candidates.append(os.path.join(os.path.dirname(os.path.abspath(cfg_path)), nf))
+            if cfg_path:
+                candidates.append(os.path.join(os.path.dirname(os.path.abspath(cfg_path)), os.path.basename(nf)))
+            candidates.append("/etc/bench-config/nodes.txt")
+            loaded = False
+            for cp in candidates:
+                if os.path.isfile(cp):
+                    _add(load_nodes_file(cp))
+                    loaded = True
+                    break
+            if not loaded:
+                raise RuntimeError(f"nodes_file '{nf}' not found (checked: {candidates})")
+
+        for raw in (cfg.get("nodes"), topo_cfg.get("nodes")):
+            if not raw:
+                continue
+            if isinstance(raw, str):
+                _add(parse_nodes_text(raw))
+            elif isinstance(raw, list):
+                _add([str(x) for x in raw])
+        return nodes
+
+
+    def discover_topology(k8s: K8sClient, cfg: Dict[str, Any], cfg_path: str) -> Dict[str, Any]:
+        topo_cfg = cfg.get("topology", {}) or {}
+        manual_cab_nodes = topo_cfg.get("cabinet_nodes") or {}
+        if isinstance(manual_cab_nodes, dict) and any(manual_cab_nodes.values()):
+            cabinets = {str(k): list(v) for k, v in manual_cab_nodes.items() if v}
+            groups = split_into_2cab_groups(cabinets)
+            all_n = [n for g in groups for n in g.all_nodes]
+            return {
+                "groups": groups,
+                "cabinets": cabinets,
+                "node_meta": {},
+                "l2_domains": {"manual": all_n},
+                "hc_domains": {"manual": all_n},
+            }
+
+        requested_nodes = resolve_input_nodes(cfg, cfg_path)
+        all_nodes = k8s.list_nodes()
+        busy_nodes = set()
+        only_free = bool(topo_cfg.get("only_free_nodes", True))
+        npu_res = topo_cfg.get("npu_resource_name", "huawei.com/ascend-1980")
+        if only_free:
+            for p in k8s.list_pods(all_namespaces=True):
+                phase = p.get("status", {}).get("phase", "")
+                if phase not in ("Running", "Pending"):
+                    continue
+                nname = p.get("spec", {}).get("nodeName")
+                if not nname:
+                    continue
+                for c in p.get("spec", {}).get("containers", []):
+                    if int(c.get("resources", {}).get("limits", {}).get(npu_res, 0)) > 0:
+                        busy_nodes.add(nname)
+                        break
+
+        return group_k8s_nodes_by_labels(
+            k8s_nodes=all_nodes,
+            requested_nodes=requested_nodes or None,
+            topo_cfg=topo_cfg,
+            busy_nodes=busy_nodes,
+        )
+
+
+    def save_log(raw_dir: str, rel_name: str, content: str) -> None:
+        full = os.path.join(raw_dir, rel_name)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(content)
+
+
+    def run_single_hccl_case(
+        combo: HcclCombo,
+        mode: str,
+        op: str,
+        cfg: Dict[str, Any],
+        worker_info: Dict[str, Dict[str, Any]],
+        ssh_port: int,
+        key_path: str,
+        raw_dir: str,
+        slot_idx: int,
+        hccl_base_port: int,
+    ) -> Dict[str, Any]:
+        hccl_cfg = cfg["hccl"]
+        begin_sz = str(hccl_cfg.get("begin_size", "8G"))
+        end_sz = str(hccl_cfg.get("end_size", "8G"))
+        dtype = str(hccl_cfg.get("datatype", "fp32"))
+        iters = int(hccl_cfg.get("iters", 10))
+        warmup = int(hccl_cfg.get("warmup_iters", 5))
+        check = int(hccl_cfg.get("check", 0))
+        buffsize = str(hccl_cfg.get("buffsize", "8192"))
+        exec_timeout = int(hccl_cfg.get("exec_timeout", 450))
+        connect_timeout = int(hccl_cfg.get("connect_timeout", 450))
+        cmd_timeout = int(hccl_cfg.get("case_timeout", 600))
+        npus_per_node = int(cfg.get("npus_per_node", 8))
+
+        if mode == "high_bw":
+            algo_env = str(hccl_cfg.get("high_bw_algo", "meshconcur"))
+            accel = str(hccl_cfg.get("high_bw_accelerator", "default"))
+            fallback_accel = ""
+            record_size = str(hccl_cfg.get("high_bw_record_size", end_sz))
+            algo_desc = f"HCCL_ALGO={algo_env},-a {accel}"
+        else:
+            algo_env = ""
+            accel = str(hccl_cfg.get("low_lat_accelerator", "ccu_ms"))
+            fallback_accel = str(hccl_cfg.get("low_lat_fallback_accelerator", "ccu_sched"))
+            record_size = str(hccl_cfg.get("low_lat_record_size", begin_sz))
+            algo_desc = f"unset HCCL_ALGO,-a {accel}"
+
+        bin_name = op if op.endswith("_test") else f"{op}_test"
+        master = combo.nodes[0]
+        master_iface = worker_info[master].get("default_iface", "enp39s0f3")
+        if_base_port = hccl_base_port + slot_idx * 16
+        total_ranks = len(combo.nodes) * npus_per_node
+
+        def _exec_with_accel(use_accel: str) -> Tuple[int, str, str, Dict[str, Any], str]:
+            hf_path = f"/tmp/hf_{combo.combo_id}_{mode}_{op}.txt"
+            hf_lines = "\n".join(f"{n} slots={npus_per_node}" for n in combo.nodes)
+            algo_export = f"export HCCL_ALGO={shlex.quote(algo_env)}; " if algo_env else "unset HCCL_ALGO; "
+            algo_mpi = f"-x HCCL_ALGO={shlex.quote(algo_env)} " if algo_env else ""
+            if len(combo.nodes) == 1:
+                host_opts = ""
+                host_disp = ""
+            else:
+                host_opts = (
+                    f"-hostfile {hf_path} "
+                    f"--mca plm_rsh_args {shlex.quote(f'-p {ssh_port} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null')} "
+                    f"--mca btl_tcp_if_include {master_iface} "
+                )
+                host_disp = f"-hostfile {','.join(combo.nodes)} --mca btl_tcp_if_include {master_iface} "
+            mpi_body = (
+                f"mpirun --allow-run-as-root --prefix /usr/local/openmpi/ "
+                f"{host_opts}"
+                f"-x HCCL_BUFFSIZE={buffsize} "
+                f"-x HCCL_CONNECT_TIMEOUT={connect_timeout} "
+                f"-x HCCL_EXEC_TIMEOUT={exec_timeout} "
+                f"-x HCCL_IF_BASE_PORT={if_base_port} "
+                f"-x HCCL_SOCKET_IFNAME={master_iface} "
+                f"-x HCCL_SOCKET_FAMILY=AF_INET "
+                f"-x INSTALL_DIR=/usr/local/Ascend/ascend-toolkit/latest "
+                f"-x LD_LIBRARY_PATH "
+                f"{algo_mpi}"
+                f"-n {total_ranks} "
+                f"{HCCL_DIR}/bin/{bin_name} "
+                f"-p {npus_per_node} -b {begin_sz} -e {end_sz} -f 2 -d {dtype} -n {iters} -w {warmup} -c {check} -a {use_accel}"
+            )
+            disp_cmd = (
+                f"{algo_export}"
+                f"mpirun --allow-run-as-root --prefix /usr/local/openmpi/ "
+                f"{host_disp}"
+                f"-x HCCL_BUFFSIZE={buffsize} -x HCCL_IF_BASE_PORT={if_base_port} "
+                f"-x HCCL_SOCKET_IFNAME={master_iface} {algo_mpi}"
+                f"-n {total_ranks} {HCCL_DIR}/bin/{bin_name} "
+                f"-p {npus_per_node} -b {begin_sz} -e {end_sz} -f 2 -d {dtype} -n {iters} -w {warmup} -c {check} -a {use_accel}"
+            )
+            cmd = (
+                f"cat > {hf_path} <<'EOF'\n{hf_lines}\nEOF\n"
+                f"{algo_export}"
+                f"cd {HCCL_DIR} && "
+                f"{mpi_body}"
+            )
+            rc, out, err = run_ssh(master, cmd, ssh_port, key_path, timeout=cmd_timeout)
+            parsed = parse_hccl_output(out + "\n" + err, target_size_str=record_size)
+            return rc, out, err, parsed, disp_cmd
+
+        log(f"HCCL START {combo.combo_id} | {mode} | {op} | nodes={len(combo.nodes)} | {algo_desc} | record={record_size}")
+        t0 = time.monotonic()
+        rc, out, err, parsed, disp_cmd = _exec_with_accel(accel)
+        used_note = ""
+        if (
+            (rc != 0 or not parsed["ok"])
+            and mode == "low_lat"
+            and fallback_accel
+            and fallback_accel != accel
+        ):
+            log(f"HCCL RETRY {combo.combo_id} | {mode} | {op} with fallback -a {fallback_accel}")
+            save_log(raw_dir, f"hccl/{combo.combo_id}_{mode}_{op}_{accel}_fail.log", f"RC={rc}\n---STDOUT---\n{out}\n---STDERR---\n{err}")
+            rc, out, err, parsed, disp_cmd = _exec_with_accel(fallback_accel)
+            algo_desc = f"unset HCCL_ALGO,-a {fallback_accel} (fallback from {accel})"
+            used_note = f"fallback:{accel}->{fallback_accel}"
+
+        elapsed_s = round(time.monotonic() - t0, 2)
+        save_log(raw_dir, f"hccl/{combo.combo_id}_{mode}_{op}.log", f"RC={rc}\nCMD={disp_cmd}\n---STDOUT---\n{out}\n---STDERR---\n{err}")
+        ok = (rc == 0 and parsed["ok"])
+        status = "PASS" if ok else "FAIL"
+        log(
+            f"HCCL {status} {combo.combo_id} | {mode} | {op} | "
+            f"size={record_size} | bw={parsed.get('alg_bandwidth_gbps')} GB/s | us={parsed.get('avg_time_us')} | "
+            f"steps={len(parsed.get('all_rows', []))} | check={parsed.get('check_result')} | {elapsed_s}s"
+        )
+        return {
+            "group_id": combo.group_id,
+            "combo_id": combo.combo_id,
+            "scale": combo.scale,
+            "scope": combo.scope,
+            "display_nodes": combo.display_nodes,
+            "nodes": list(combo.nodes),
+            "node_ips": ",".join(combo.nodes),
+            "mode": mode,
+            "op": op,
+            "algo_desc": algo_desc,
+            "record_size": record_size,
+            "bytes": parsed.get("bytes"),
+            "avg_time_us": parsed.get("avg_time_us"),
+            "alg_bandwidth_gbps": parsed.get("alg_bandwidth_gbps"),
+            "check_result": parsed.get("check_result"),
+            "status": status,
+            "note": used_note or ("" if ok else f"rc={rc}"),
+            "command": disp_cmd,
+            "all_rows": parsed.get("all_rows", []),
+            "elapsed_s": elapsed_s,
+        }
+
+
+    def _fmt_bytes_arg(n: int) -> str:
+        if n >= 1024 ** 3 and n % (1024 ** 3) == 0:
+            return f"{n // (1024 ** 3)}G"
+        if n >= 1024 ** 2 and n % (1024 ** 2) == 0:
+            return f"{n // (1024 ** 2)}M"
+        if n >= 1024 and n % 1024 == 0:
+            return f"{n // 1024}K"
+        return str(n)
+
+
+    def _fmt_bytes_gib_label(n: int) -> str:
+        if n >= 1024 ** 3 and n % (1024 ** 3) == 0:
+            return f"{n // (1024 ** 3)}GiB"
+        if n >= 1024 ** 2 and n % (1024 ** 2) == 0:
+            return f"{n // (1024 ** 2)}MiB"
+        if n >= 1024 and n % 1024 == 0:
+            return f"{n // 1024}KiB"
+        return f"{n}B"
+
+
+    def run_single_hixl_case(
+        hc: HixlCase,
+        cfg: Dict[str, Any],
+        worker_info: Dict[str, Dict[str, Any]],
+        ssh_port: int,
+        key_path: str,
+        raw_dir: str,
+    ) -> Dict[str, Any]:
+        hixl_cfg = cfg["hixl"]
+        transport = str(hixl_cfg.get("transport", "ub"))
+        block_sizes_raw = str(hixl_cfg.get("block_sizes", "16K,128K,512K,1M,4M,16M,64M,1G"))
+        bs_parsed = [(b.strip(), parse_size_bytes(b.strip())) for b in block_sizes_raw.split(",") if b.strip()]
+        bs_desc = ",".join(lbl for lbl, _ in bs_parsed)
+        loops = int(hixl_cfg.get("loops", 3))
+        transfer_size = str(hixl_cfg.get("transfer_size", "1G"))
+        buffer_size = str(hixl_cfg.get("buffer_size", "2G"))
+        case_timeout = int(hixl_cfg.get("case_timeout", 300))
+
+        base_ts_bytes = parse_size_bytes(transfer_size)
+        base_buf_bytes = parse_size_bytes(buffer_size)
+        max_bs = max(b for _, b in bs_parsed)
+        use_async = (hc.sync_mode == "async")
+        batch_num = max(1, int(hc.async_batch_num))
+
+        # Build single invocation whenever possible (satisfies hixl_comm_bench ValidateAsyncConfig:
+        #   transfer_size % async_batch_num == 0 AND (transfer_size / async_batch_num) % block_size == 0)
+        # Fall back to 2 sub-batches only if custom non-divisible block sizes are provided.
+        sub_batches: List[Tuple[str, int, int]] = []  # (block_sizes_csv, ts_bytes, buf_bytes)
+        if (not use_async) or batch_num <= 1:
+            ts_bytes = max(base_ts_bytes, max_bs)
+            buf_bytes = max(base_buf_bytes, ts_bytes)
+            sub_batches.append((bs_desc, ts_bytes, buf_bytes))
+            effective_ts_desc = _fmt_bytes_gib_label(ts_bytes)
+        else:
+            single_ts = max(base_ts_bytes, max_bs * batch_num)
+            if single_ts % batch_num != 0:
+                single_ts = ((single_ts + batch_num - 1) // batch_num) * batch_num
+            per_req = single_ts // batch_num
+            if all((per_req % b == 0) for _, b in bs_parsed):
+                buf_bytes = max(base_buf_bytes, single_ts)
+                sub_batches.append((bs_desc, single_ts, buf_bytes))
+                effective_ts_desc = _fmt_bytes_gib_label(single_ts)
+            else:
+                normal_bs = [
+                    lbl for lbl, b in bs_parsed
+                    if (base_ts_bytes % batch_num == 0) and ((base_ts_bytes // batch_num) % b == 0)
+                ]
+                large_bs = [(lbl, b) for lbl, b in bs_parsed if lbl not in normal_bs]
+                if normal_bs:
+                    buf_bytes = max(base_buf_bytes, base_ts_bytes)
+                    sub_batches.append((",".join(normal_bs), base_ts_bytes, buf_bytes))
+                if large_bs:
+                    max_l = max(b for _, b in large_bs)
+                    ts2 = max_l * batch_num
+                    buf2 = max(base_buf_bytes, ts2)
+                    sub_batches.append((",".join(lbl for lbl, _ in large_bs), ts2, buf2))
+                if len(sub_batches) == 1:
+                    effective_ts_desc = _fmt_bytes_gib_label(sub_batches[0][1])
+                else:
+                    extra_lbls = ",".join(lbl for lbl, _ in large_bs)
+                    effective_ts_desc = f"{_fmt_bytes_gib_label(base_ts_bytes)} ({extra_lbls}块:{_fmt_bytes_gib_label(sub_batches[-1][1])})"
+
+        cpu_bind = bool(hixl_cfg.get("cpu_bind", True))
+        t_bind = resolve_hixl_bind_prefix(hc.target_dev, worker_info[hc.target_node], cpu_bind)
+        i_bind = resolve_hixl_bind_prefix(hc.init_dev, worker_info[hc.init_node], cpu_bind)
+        t_exec = f"{t_bind} {HIXL_BIN}" if t_bind else HIXL_BIN
+        i_exec = f"{i_bind} {HIXL_BIN}" if i_bind else HIXL_BIN
+        t_ip = hc.target_node
+        i_ip = hc.init_node
+        same_node = (t_ip == i_ip)
+
+        log(f"HIXL START {hc.case_id} | {hc.direction} | {hc.sync_label} | bind={cpu_bind} | {hc.client_label} -> {hc.server_label}")
+        t0 = time.monotonic()
+        bws: Dict[str, float] = {}
+        all_ok = True
+        log_sections: List[str] = []
+        cmd_displays: List[str] = []
+
+        for sb_idx, (sub_bs_csv, ts_bytes, buf_bytes) in enumerate(sub_batches):
+            t_port, i_port = alloc_hixl_ports(2)
+            slot_tag = f"{t_port}_{i_port}"
+            eng_t = f"127.0.0.1:{t_port}" if same_node else f"{t_ip}:{t_port}"
+            eng_i = f"127.0.0.1:{i_port}" if same_node else f"{i_ip}:{i_port}"
+            ts_arg = _fmt_bytes_arg(ts_bytes)
+            buf_arg = _fmt_bytes_arg(buf_bytes)
+            out_sub = f"/tmp/hixl_out_{slot_tag}_{hc.direction}_{sb_idx}"
+
+            t_disp = (
+                f"{t_exec} --role=target --device_id={hc.target_dev} "
+                f"--local_engine={eng_t} --memory={hc.target_mem} --peer_count=1 "
+                f"--peer_wait_s=120 --transport={transport} --buffer_size={buf_arg}"
+            )
+            i_disp = (
+                f"{i_exec} --role=initiator --device_id={hc.init_dev} "
+                f"--local_engine={eng_i} --remote_engine={eng_t} "
+                f"--memory={hc.initiator_mem} --remote_memory={hc.target_mem} --op={hc.op} "
+                f"--transport={transport} --transfer_size={ts_arg} "
+                f"--buffer_size={buf_arg} --block_sizes={sub_bs_csv} "
+                f"--use_async={'true' if use_async else 'false'} --async_batch_num={batch_num} "
+                f"--loops={loops}"
+            )
+            cmd_displays.append(f"[Target@{t_ip}] {t_disp}\n[Initiator@{i_ip}] {i_disp}")
+
+            coord_port = t_port + 10000
+            target_cmd = (
+                f"rm -rf {out_sub}; mkdir -p {out_sub}; "
+                f"nohup {t_disp} "
+                f"< /dev/null > {out_sub}/target.log 2>&1 & TPID=$!; echo $TPID > {out_sub}/target.pid; "
+                f"for _i in $(seq 1 30); do "
+                f"  if ! kill -0 $TPID 2>/dev/null; then break; fi; "
+                f"  if ss -tln 2>/dev/null | grep -qE ':{coord_port}\\b'; then break; fi; "
+                f"  sleep 0.3; "
+                f"done; "
+                f"if ! ss -tln 2>/dev/null | grep -qE ':{coord_port}\\b'; then sleep 1; fi"
+            )
+            init_cmd = (
+                f"rm -rf {out_sub}_init; mkdir -p {out_sub}_init; "
+                f"{i_disp} --output_dir={out_sub}_init"
+            )
+            cleanup_cmd = (
+                f"if [ -f {out_sub}/target.pid ]; then "
+                f"  TPID=$(cat {out_sub}/target.pid); "
+                f"  if kill -0 $TPID 2>/dev/null; then "
+                f"    kill $TPID 2>/dev/null || true; sleep 0.2; "
+                f"    kill -9 $TPID 2>/dev/null || true; "
+                f"  fi; "
+                f"fi; "
+                f"cat {out_sub}/target.log 2>/dev/null || true; rm -rf {out_sub}"
+            )
+
+            trc, tout, terr = run_ssh(t_ip, target_cmd, ssh_port, key_path, timeout=60)
+            if trc != 0:
+                all_ok = False
+                log_sections.append(f"=== SUB_BATCH {sb_idx} ({sub_bs_csv}, ts={ts_arg}, buf={buf_arg}) TARGET_START_FAIL rc={trc} ===\n{tout}\n{terr}")
+                continue
+
+            irc, iout, ierr = run_ssh(i_ip, init_cmd, ssh_port, key_path, timeout=case_timeout)
+            _, csv_out, _ = run_ssh(i_ip, f"cat {out_sub}_init/*.csv 2>/dev/null || true; rm -rf {out_sub}_init", ssh_port, key_path, timeout=30)
+            _, tlog, _ = run_ssh(t_ip, cleanup_cmd, ssh_port, key_path, timeout=30)
+
+            sb_bws = parse_hixl_output(iout, csv_out)
+            bws.update(sb_bws)
+            if irc != 0 or len(sb_bws) == 0:
+                all_ok = False
+            log_sections.append(
+                f"=== SUB_BATCH {sb_idx} ({sub_bs_csv}, ts={ts_arg}, buf={buf_arg}) INIT_RC={irc} ===\n"
+                f"---INIT_STDOUT---\n{iout}\n---INIT_STDERR---\n{ierr}\n---CSV---\n{csv_out}\n---TARGET_LOG---\n{tlog}"
+            )
+
+        elapsed_s = round(time.monotonic() - t0, 2)
+        expected_cnt = len(bs_parsed)
+        ok = all_ok and (len(bws) >= expected_cnt)
+        status = "PASS" if ok else "FAIL"
+        save_log(
+            raw_dir,
+            f"hixl/{hc.case_id}_{hc.direction}.log",
+            "\n\n".join(log_sections),
+        )
+        log(f"HIXL {status} {hc.case_id} | {hc.direction} | {hc.sync_label} | parsed_sizes={len(bws)}/{expected_cnt} | {elapsed_s}s")
+        return {
+            "group_id": hc.group_id,
+            "subset": hc.subset,
+            "subclass": hc.subclass,
+            "pattern_idx": hc.pattern_idx,
+            "pair_idx": hc.pair_idx,
+            "direction": hc.direction,
+            "transport": transport,
+            "initiator_mem": hc.initiator_mem,
+            "target_mem": hc.target_mem,
+            "op": hc.op,
+            "sync_mode": hc.sync_mode,
+            "async_batch_num": batch_num,
+            "sync_label": hc.sync_label,
+            "meaning": hc.meaning,
+            "client_label": hc.client_label,
+            "server_label": hc.server_label,
+            "client_ip": hc.init_node,
+            "server_ip": hc.target_node,
+            "display_name": hc.display_name,
+            "block_sizes_desc": bs_desc,
+            "transfer_size_desc": effective_ts_desc,
+            "status": status,
+            "bandwidths": bws,
+            "command": "\n---\n".join(cmd_displays),
+            "elapsed_s": elapsed_s,
+        }
+
+
+    def run_bus_suite(
+        group: GroupSpec,
+        cfg: Dict[str, Any],
+        worker_info: Dict[str, Dict[str, Any]],
+        ssh_port: int,
+        key_path: str,
+        raw_dir: str,
+    ) -> List[Dict[str, Any]]:
+        cases = build_bus_cases(group)
+        results: List[Dict[str, Any]] = []
+        dmi_cache: Optional[Dict[str, Optional[float]]] = None
+        transport = str(cfg.get("hixl", {}).get("transport", "ub"))
+        transfer_size = str(cfg.get("bus", {}).get("transfer_size", "1G"))
+        buffer_size = str(cfg.get("bus", {}).get("buffer_size", "2G"))
+        loops = int(cfg.get("bus", {}).get("loops", 3))
+
+        for bc in cases:
+            if bc.op in ("D2H", "H2D"):
+                log(f"BUS START {bc.group_id} ascend-dmi --bw -t {bc.op.lower()} -d 0 on {bc.node_a}")
+                cmd = (
+                    f"source /opt/ascend_dmi_env.sh >/dev/null 2>&1 || true; "
+                    f"printf 'Y\\n' | ascend-dmi --bw -t {bc.op.lower()} -d 0 --fmt json"
+                )
+                rc, out, err = run_ssh(bc.node_a, cmd, ssh_port, key_path, timeout=180)
+                save_log(raw_dir, f"bus/{bc.group_id}_ascend_dmi_{bc.op.lower()}.log", f"RC={rc}\n{out}\n{err}")
+                parsed_dmi = parse_ascend_dmi_bandwidth(out, default_direction=bc.op)
+                val = parsed_dmi.get(bc.op)
+                results.append(
+                    {
+                        "group_id": bc.group_id,
+                        "category": bc.category,
+                        "op": bc.op,
+                        "scene": bc.scene,
+                        "node_ips": bc.node_a,
+                        "bandwidth_gbps": val,
+                        "status": "PASS" if (rc == 0 and val is not None) else "FAIL",
+                        "remark": bc.remark,
+                        "command": f"[{bc.node_a}] {cmd}",
+                    }
+                )
+                log(f"BUS {'PASS' if (rc == 0 and val is not None) else 'FAIL'} {bc.op} {bc.scene} -> {val} GB/s")
+                continue
+
+            # D2D pairwise concurrent bandwidth via hixl_comm_bench (both directions simultaneously per pair)
+            log(f"BUS START {bc.case_id} | {bc.scene} | pairs={bc.pairs}")
+            same_node = (bc.node_a == bc.node_b)
+            ports = alloc_hixl_ports(len(bc.pairs) * 2)
+            pids_a: List[Tuple[str, int]] = []
+            pids_b: List[Tuple[str, int]] = []
+            tag = bc.case_id
+            # Launch targets on both nodes for every pair (bidirectional D2D)
+            t_cmds_a, t_cmds_b = [], []
+            i_cmds_a, i_cmds_b = [], []
+            for idx, (da, db) in enumerate(bc.pairs):
+                pa, pb = ports[idx * 2], ports[idx * 2 + 1]
+                ea = f"127.0.0.1:{pa}" if same_node else f"{bc.node_a}:{pa}"
+                eb = f"127.0.0.1:{pb}" if same_node else f"{bc.node_b}:{pb}"
+                # Target on node_b dev db listening on eb; Target on node_a dev da listening on ea
+                t_cmds_b.append(
+                    f"nohup {HIXL_BIN} --role=target --device_id={db} --local_engine={eb} "
+                    f"--memory=device --peer_count=1 --peer_wait_s=90 --transport={transport} --buffer_size={buffer_size} "
+                    f"< /dev/null > /tmp/{tag}_tb_{idx}.log 2>&1 & echo $! > /tmp/{tag}_tb_{idx}.pid"
+                )
+                i_cmds_a.append(
+                    f"{HIXL_BIN} --role=initiator --device_id={da} --local_engine={ea} --remote_engine={eb} "
+                    f"--memory=device --remote_memory=device --op=write --transport={transport} "
+                    f"--transfer_size={transfer_size} --buffer_size={buffer_size} --block_sizes=16M --loops={loops} "
+                    f"> /tmp/{tag}_ia_{idx}.log 2>&1"
+                )
+
+            run_ssh(bc.node_b, "; ".join(t_cmds_b) + "; sleep 2", ssh_port, key_path, timeout=60)
+            run_cmd_a = " & ".join(f"({c})" for c in i_cmds_a) + " & wait"
+            irc, iout, ierr = run_ssh(bc.node_a, run_cmd_a, ssh_port, key_path, timeout=300)
+            _, logs_a, _ = run_ssh(
+                bc.node_a,
+                f"cat /tmp/{tag}_ia_*.log 2>/dev/null || true; rm -f /tmp/{tag}_ia_*.log",
+                ssh_port, key_path, timeout=30,
+            )
+            run_ssh(
+                bc.node_b,
+                f"for f in /tmp/{tag}_tb_*.pid; do [ -f \"$f\" ] && kill $(cat \"$f\") 2>/dev/null || true; done; rm -f /tmp/{tag}_tb_*.pid /tmp/{tag}_tb_*.log",
+                ssh_port, key_path, timeout=30,
+            )
+            save_log(raw_dir, f"bus/{bc.case_id}.log", f"RC={irc}\n{logs_a}\n{ierr}")
+
+            # Sum aggregate bandwidth across concurrent pairs
+            total_bw = 0.0
+            ok_pairs = 0
+            for block in logs_a.split("[RESULT] throughput summary"):
+                if "=" not in block:
+                    continue
+                parsed = parse_hixl_output("[RESULT] throughput summary" + block)
+                if parsed:
+                    total_bw += max(parsed.values())
+                    ok_pairs += 1
+            agg_bw = round(total_bw, 2) if ok_pairs > 0 else None
+            status = "PASS" if (ok_pairs == len(bc.pairs)) else "FAIL"
+            bus_node_ips = bc.node_a if same_node else f"{bc.node_a},{bc.node_b}"
+            bus_cmd_disp = (
+                f"[Target@{bc.node_b}] " + " ; ".join(t_cmds_b)
+                + f"\n[Initiator@{bc.node_a}] " + " & ".join(i_cmds_a)
+            )
+            results.append(
+                {
+                    "group_id": bc.group_id,
+                    "category": bc.category,
+                    "op": bc.op,
+                    "scene": bc.scene,
+                    "node_ips": bus_node_ips,
+                    "bandwidth_gbps": agg_bw,
+                    "status": status,
+                    "remark": f"{bc.remark} (pairs={ok_pairs}/{len(bc.pairs)})",
+                    "command": bus_cmd_disp,
+                }
+            )
+            log(f"BUS {status} {bc.op} {bc.scene} -> {agg_bw} GB/s ({ok_pairs}/{len(bc.pairs)})")
+
+        return results
+
+
+    def run_group(
+        group: GroupSpec,
+        group_idx: int,
+        cfg: Dict[str, Any],
+        worker_info: Dict[str, Dict[str, Any]],
+        ssh_port: int,
+        key_path: str,
+        raw_dir: str,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Dict[Tuple[str, str], float]]:
+        suites = set(cfg.get("suites", ["hccl", "hixl"]))
+        hccl_res: List[Dict[str, Any]] = []
+        hixl_res: List[Dict[str, Any]] = []
+        bus_res: List[Dict[str, Any]] = []
+        group_timings: Dict[Tuple[str, str], float] = defaultdict(float)
+        hccl_base_port = 60000 + group_idx * 400
+
+        # 1. HCCL 2-cabinet suite (per-combo pipelined concurrency within each disjoint wave)
+        if "hccl" in suites:
+            hccl_cfg = cfg["hccl"]
+            scales = hccl_cfg.get("scales", [1, 2, 4, 8, 16])
+            modes = hccl_cfg.get("modes", ["high_bw", "low_lat"])
+            ops = hccl_cfg.get("operators", ["alltoall", "all_gather", "all_reduce", "broadcast", "reduce_scatter", "alltoallv", "sendrecv"])
+            inter_parallel = bool(hccl_cfg.get("inter_cabinet_parallel", True))
+
+            def _run_combo_all_ops(s_i: int, combo: HcclCombo) -> List[Dict[str, Any]]:
+                out_list: List[Dict[str, Any]] = []
+                for mode in modes:
+                    for op in ops:
+                        out_list.append(
+                            run_single_hccl_case(
+                                combo, mode, op, cfg, worker_info,
+                                ssh_port, key_path, raw_dir, s_i, hccl_base_port,
+                            )
+                        )
+                return out_list
+
+            waves = build_hccl_waves(group, scales)
+            for wave_name, is_inter, combos in waves:
+                max_w = len(combos) if (not is_inter or inter_parallel) else 1
+                log(f"[{group.group_id}] HCCL wave={wave_name} combos={len(combos)} max_workers={max_w} (pipelined {len(modes)*len(ops)} ops/slot)")
+                wave_scale = combos[0].scale
+                t_w = time.monotonic()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as ex:
+                    futs = [ex.submit(_run_combo_all_ops, s_i, combo) for s_i, combo in enumerate(combos)]
+                    for fut in concurrent.futures.as_completed(futs):
+                        hccl_res.extend(fut.result())
+                group_timings[("HCCL", f"每次选{wave_scale}个节点")] += time.monotonic() - t_w
+
+        # 2. HIXL suite (v3: per-slot pipelined concurrency within each subset, no per-pattern barriers)
+        if "hixl" in suites:
+            hixl_cfg = cfg["hixl"]
+            subsets = hixl_cfg.get("subsets", ["1node", "2node_intra", "2node_inter"])
+            directions = hixl_cfg.get("directions", list(DIRECTION_MAP.keys()))
+            sync_modes = hixl_cfg.get("sync_modes", ["sync", "async"])
+            async_batch_nums = [int(x) for x in hixl_cfg.get("async_batch_nums", [1, 2, 4])]
+            inter_parallel = bool(hixl_cfg.get("inter_cabinet_parallel", True))
+
+            hwaves = build_hixl_waves(
+                group,
+                subsets,
+                directions=directions,
+                sync_modes=sync_modes,
+                async_batch_nums=async_batch_nums,
+            )
+            subset_buckets: Dict[Tuple[str, bool], Dict[int, List[HixlCase]]] = {}
+            subset_order_keys: List[Tuple[str, bool]] = []
+            for _wave_name, is_inter, cases in hwaves:
+                if not cases:
+                    continue
+                bkey = (cases[0].subset, is_inter)
+                if bkey not in subset_buckets:
+                    subset_buckets[bkey] = defaultdict(list)
+                    subset_order_keys.append(bkey)
+                for hc in cases:
+                    subset_buckets[bkey][hc.pair_idx].append(hc)
+
+            def _run_hixl_slot(slot_cases: List[HixlCase]) -> List[Dict[str, Any]]:
+                return [
+                    run_single_hixl_case(hc, cfg, worker_info, ssh_port, key_path, raw_dir)
+                    for hc in slot_cases
+                ]
+
+            for bkey in subset_order_keys:
+                subset_name, is_inter = bkey
+                slots_map = subset_buckets[bkey]
+                slot_keys = sorted(slots_map.keys())
+                subclass_lbl = slots_map[slot_keys[0]][0].subclass
+                max_w = len(slot_keys) if (not is_inter or inter_parallel) else 1
+                total_cases = sum(len(v) for v in slots_map.values())
+                log(f"[{group.group_id}] HIXL subset={subset_name} ({subclass_lbl}) slots={len(slot_keys)} total_cases={total_cases} max_workers={max_w} (pipelined)")
+                t_w = time.monotonic()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as ex:
+                    futs = [ex.submit(_run_hixl_slot, slots_map[sk]) for sk in slot_keys]
+                    for fut in concurrent.futures.as_completed(futs):
+                        hixl_res.extend(fut.result())
+                group_timings[("HIXL", subclass_lbl)] += time.monotonic() - t_w
+
+        # 3. Bus suite (optional)
+        if "bus" in suites:
+            t_b = time.monotonic()
+            bus_res.extend(run_bus_suite(group, cfg, worker_info, ssh_port, key_path, raw_dir))
+            group_timings[("Bus", "灵衢总线带宽")] += time.monotonic() - t_b
+
+        return hccl_res, hixl_res, bus_res, dict(group_timings)
+
+
+    def main() -> int:
+        cfg_path = os.environ.get("BENCH_CONFIG_PATH", "/etc/bench-config/config.yaml")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            user_cfg = yaml.safe_load(f) or {}
+        cfg = _deep_merge(DEFAULT_CONFIG, user_cfg)
+
+        start_dt = datetime.datetime.now()
+        run_id = cfg.get("run_id") or start_dt.strftime("run-%Y%m%d-%H%M%S")
+        namespace = cfg.get("namespace", "default")
+        image = cfg["image"]
+        image_pull_secret = cfg.get("image_pull_secret", "default-secret")
+        ssh_port = int(cfg.get("ssh_port", 38987))
+        output_root = cfg.get("output_dir", "/mnt/sfs_turbo/yace-reports")
+        run_dir = os.path.join(output_root, run_id)
+        raw_dir = os.path.join(run_dir, "raw")
+        os.makedirs(raw_dir, exist_ok=True)
+        suites = set(cfg.get("suites", ["hccl", "hixl"]))
+
+        standalone_cfg = cfg.get("standalone", {}) or {}
+        standalone = bool(standalone_cfg.get("enabled", False))
+        k8s: Optional[K8sClient] = None
+        node_meta: Dict[str, Any] = {}
+        if standalone:
+            raw_cabs = standalone_cfg.get("cabinets")
+            if raw_cabs:
+                cabinets = {k: list(v) for k, v in raw_cabs.items()}
+            else:
+                cabinets = {"cab-00": resolve_input_nodes(cfg, cfg_path)}
+            if not any(cabinets.values()):
+                raise RuntimeError("standalone mode requires standalone.cabinets, nodes_file, or nodes")
+            groups = split_into_2cab_groups(cabinets)
+            all_nodes = [n for g in groups for n in g.all_nodes]
+            l2_domains = {"standalone": list(all_nodes)}
+            hc_domains = {"standalone": list(all_nodes)}
+        else:
+            k8s = K8sClient(namespace=namespace)
+            topo_res = discover_topology(k8s, cfg, cfg_path)
+            groups = topo_res["groups"]
+            cabinets = topo_res["cabinets"]
+            node_meta = topo_res["node_meta"]
+            l2_domains = topo_res["l2_domains"]
+            hc_domains = topo_res["hc_domains"]
+            all_nodes = [n for g in groups for n in g.all_nodes]
+
+        log(f"Run {run_id} (standalone={standalone}): {len(hc_domains)} hypercluster(s), {len(l2_domains)} L2 group(s), {len(cabinets)} L1 cabinet(s), {len(all_nodes)} nodes, {len(groups)} 2-cab group(s)")
+        for g in groups:
+            log(
+                f"  {g.group_id}: hc={g.hypercluster or '-'} L2={g.hyperinstance_group or '-'} "
+                f"cabA={g.cab_a_id} ({len(g.cab_a_nodes)}) cabB={g.cab_b_id} ({len(g.cab_b_nodes)})"
+            )
+
+        # Prepare SSH keypair
+        tmpdir = tempfile.mkdtemp(prefix="bench_ssh_")
+        if standalone and standalone_cfg.get("ssh_key_path"):
+            key_path = str(standalone_cfg["ssh_key_path"])
+            priv_bytes = b""
+            pub_bytes = b""
+        else:
+            key_path = os.path.join(tmpdir, "id_rsa")
+            subprocess.run(["ssh-keygen", "-t", "rsa", "-b", "2048", "-N", "", "-f", key_path, "-q"], check=True)
+            with open(key_path, "rb") as f:
+                priv_bytes = f.read()
+            with open(key_path + ".pub", "rb") as f:
+                pub_bytes = f.read()
+
+        ssh_secret_name = f"bench-ssh-{run_id}"
+        scripts_cm_name = cfg.get("scripts_configmap_name", "ascend950dt-bench-scripts")
+        labels = {"app": "ascend950dt-stress-bench", "run-id": run_id}
+        created_pods: List[str] = []
+        node_to_pod: Dict[str, str] = {}
+        worker_info: Dict[str, Dict[str, Any]] = {}
+
+        hccl_results: List[Dict[str, Any]] = []
+        cluster_hccl_results: List[Dict[str, Any]] = []
+        hixl_results: List[Dict[str, Any]] = []
+        bus_results: List[Dict[str, Any]] = []
+        timing_map: Dict[Tuple[str, str], float] = {}
+        any_failure = False
+
+        try:
+            if not standalone and k8s is not None:
+                k8s.create_or_replace_secret(
+                    ssh_secret_name,
+                    {"id_rsa": priv_bytes, "id_rsa.pub": pub_bytes},
+                    labels,
+                )
+                npu_res = cfg.get("topology", {}).get("npu_resource_name", "huawei.com/ascend-1980")
+                ub_res = cfg.get("topology", {}).get("ub_resource_name", "huawei.com/ub_rdma")
+                npus_per_node = int(cfg.get("npus_per_node", 8))
+                roce_switch = bool(cfg.get("hccl", {}).get("roce_switch", False))
+                build_hccl = ("hccl" in suites) or ("cluster_hccl" in suites)
+                build_hixl = ("hixl" in suites) or ("bus" in suites)
+
+                # Launch persistent worker pods in parallel
+                for idx, node_name in enumerate(all_nodes):
+                    safe_ip = node_name.replace(".", "-")
+                    pname = f"yace-w-{run_id[-6:]}-{idx:02d}-{safe_ip}"[:63]
+                    spec = build_worker_pod_spec(
+                        pod_name=pname,
+                        node_name=node_name,
+                        namespace=namespace,
+                        image=image,
+                        image_pull_secret=image_pull_secret,
+                        ssh_secret_name=ssh_secret_name,
+                        scripts_cm_name=scripts_cm_name,
+                        ssh_port=ssh_port,
+                        build_hccl=build_hccl,
+                        build_hixl=build_hixl,
+                        roce_switch=roce_switch,
+                        output_host_path=output_root,
+                        npu_resource_name=npu_res,
+                        ub_resource_name=ub_res,
+                        npus_per_node=npus_per_node,
+                        run_id=run_id,
+                    )
+                    k8s.create_pod(spec)
+                    created_pods.append(pname)
+                    node_to_pod[node_name] = pname
+                log(f"Created {len(created_pods)} worker pods; waiting for Running...")
+                k8s.wait_pods_running(created_pods, timeout_s=int(cfg.get("worker_start_timeout", 600)))
+
+            # Wait until /tmp/worker_ready appears on every worker (compilation done)
+            ready_timeout = int(cfg.get("worker_ready_timeout", 900))
+            deadline = time.time() + ready_timeout
+            pending = set(all_nodes)
+            while pending and time.time() < deadline:
+                for node_name in sorted(list(pending)):
+                    if not standalone and k8s is not None and node_name in node_to_pod:
+                        pname = node_to_pod[node_name]
+                        pod = k8s.get_pod(pname)
+                        phase = pod.get("status", {}).get("phase", "") if pod else ""
+                        if phase in ("Failed", "Succeeded"):
+                            logs = k8s.get_pod_logs(pname, tail_lines=100)
+                            raise RuntimeError(
+                                f"Worker Pod {pname} on {node_name} terminated unexpectedly in phase={phase}\n---WORKER LOGS---\n{logs}"
+                            )
+                    rc, out, _ = run_ssh(node_name, "cat /tmp/worker_ready 2>/dev/null", ssh_port, key_path, timeout=20)
+                    if rc == 0 and out.strip().startswith("{"):
+                        try:
+                            worker_info[node_name] = json.loads(out.strip())
+                            pending.remove(node_name)
+                            log(f"Worker READY {node_name}: {worker_info[node_name]}")
+                        except json.JSONDecodeError:
+                            pass
+                if pending:
+                    log(f"Waiting for {len(pending)} workers to finish build & sshd init...")
+                    time.sleep(10)
+            if pending:
+                raise RuntimeError(f"Workers failed to become ready within {ready_timeout}s: {sorted(pending)}")
+
+            if "hixl" in suites:
+                hixl_cpu_bind = bool(cfg.get("hixl", {}).get("cpu_bind", True))
+                log(f"HIXL cpu_bind={hixl_cpu_bind}")
+                if hixl_cpu_bind:
+                    ensure_worker_npu_topo(all_nodes, worker_info, ssh_port, key_path)
+
+            # Phase 1: Run all 2-cabinet groups in parallel
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(groups))) as ex:
+                futs = [
+                    ex.submit(run_group, g, gi, cfg, worker_info, ssh_port, key_path, raw_dir)
+                    for gi, g in enumerate(groups)
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    gr_h, gr_x, gr_b, gr_t = fut.result()
+                    hccl_results.extend(gr_h)
+                    hixl_results.extend(gr_x)
+                    bus_results.extend(gr_b)
+                    for k, v in gr_t.items():
+                        timing_map[k] = max(timing_map.get(k, 0.0), v)
+
+            # Phase 1.5 & Phase 2: Respect network domains (UB -> L2 hyperinstance-group; RoCE -> hypercluster)
+            roce_mode = bool(cfg.get("hccl", {}).get("roce_switch", False))
+            scale_domains = hc_domains if roce_mode else l2_domains
+            domain_label = "hypercluster" if roce_mode else "L2(hyperinstance-group)"
+            cl_cfg = cfg.get("cluster_hccl", {})
+            hccl_modes = cfg.get("hccl", {}).get("modes", ["high_bw", "low_lat"])
+            hccl_ops = cfg.get("hccl", {}).get("operators", ["alltoall", "all_gather", "all_reduce", "broadcast", "reduce_scatter", "alltoallv", "sendrecv"])
+            extra_scales = cfg.get("hccl", {}).get("extra_scales", [])
+
+            for dom_idx, (dom_id, dom_nodes) in enumerate(scale_domains.items()):
+                extra_combos: List[HcclCombo] = []
+                if "hccl" in suites:
+                    extra_combos = build_extra_hccl_combos(dom_nodes, extra_scales)
+                    for ec in extra_combos:
+                        ec.group_id = f"cluster-{dom_idx:02d}" if len(scale_domains) > 1 else "cluster"
+                        log(f"Phase 1.5 Extra HCCL [{domain_label}={dom_id}] scale={ec.scale}: ops={hccl_ops}, modes={hccl_modes}")
+                        t_e = time.monotonic()
+                        for mode in hccl_modes:
+                            for op in hccl_ops:
+                                cluster_hccl_results.append(
+                                    run_single_hccl_case(
+                                        ec, mode, op, cfg, worker_info,
+                                        ssh_port, key_path, raw_dir, slot_idx=0, hccl_base_port=63000 + dom_idx * 50 + ec.scale * 10,
+                                    )
+                                )
+                        timing_map[("HCCL", f"每次选{ec.scale}个节点")] = max(
+                            timing_map.get(("HCCL", f"每次选{ec.scale}个节点"), 0.0), time.monotonic() - t_e
+                        )
+
+                if ("hccl" in suites) or ("cluster_hccl" in suites):
+                    dom_cabs = {g.cab_a_id for g in groups if (g.hypercluster if roce_mode else g.hyperinstance_group) == dom_id}
+                    dom_cabs |= {g.cab_b_id for g in groups if g.cab_b_id and (g.hypercluster if roce_mode else g.hyperinstance_group) == dom_id}
+                    cl_combo = build_cluster_hccl_combo(
+                        dom_nodes,
+                        num_cabinets=len(dom_cabs) if dom_cabs else len(cabinets),
+                        force=bool(cl_cfg.get("force", False)),
+                        already_covered_scales=[ec.scale for ec in extra_combos],
+                    )
+                    if cl_combo and (cl_cfg.get("enabled", True)):
+                        cl_combo.group_id = f"cluster-{dom_idx:02d}" if len(scale_domains) > 1 else "cluster"
+                        cl_ops = cl_cfg.get("operators", hccl_ops)
+                        cl_modes = cl_cfg.get("modes", hccl_modes)
+                        log(f"Phase 2 Cluster HCCL [{domain_label}={dom_id}]: {cl_combo.display_nodes}, ops={cl_ops}, modes={cl_modes}")
+                        t_c = time.monotonic()
+                        for mode in cl_modes:
+                            for op in cl_ops:
+                                cluster_hccl_results.append(
+                                    run_single_hccl_case(
+                                        cl_combo, mode, op, cfg, worker_info,
+                                        ssh_port, key_path, raw_dir, slot_idx=0, hccl_base_port=64000 + dom_idx * 50,
+                                    )
+                                )
+                        timing_map[("HCCL", f"每次选{cl_combo.scale}个节点")] = max(
+                            timing_map.get(("HCCL", f"每次选{cl_combo.scale}个节点"), 0.0), time.monotonic() - t_c
+                        )
+
+            all_recs = hccl_results + cluster_hccl_results + hixl_results + bus_results
+            any_failure = any(r.get("status") != "PASS" for r in all_recs)
+
+        except Exception as exc:
+            any_failure = True
+            log(f"FATAL: {exc}\n{traceback.format_exc()}")
+        finally:
+            end_dt = datetime.datetime.now()
+            hccl_cfg_m = cfg.get("hccl", {})
+            b_sz = str(hccl_cfg_m.get("begin_size", "1K"))
+            e_sz = str(hccl_cfg_m.get("end_size", "8G"))
+            size_label = str(hccl_cfg_m.get("size_label") or (f"{b_sz}~{e_sz}" if b_sz != e_sz else e_sz))
+
+            # Build ordered timing_records with PASS/TOTAL counts
+            case_stats: Dict[Tuple[str, str], List[int]] = defaultdict(lambda: [0, 0])
+            for r in hccl_results + cluster_hccl_results:
+                key = ("HCCL", f"每次选{int(r.get('scale', 0))}个节点")
+                case_stats[key][1] += 1
+                if r.get("status") == "PASS":
+                    case_stats[key][0] += 1
+            for hr in hixl_results:
+                key = ("HIXL", hr.get("subclass", hr.get("subset", "")))
+                case_stats[key][1] += 1
+                if hr.get("status") == "PASS":
+                    case_stats[key][0] += 1
+            for br in bus_results:
+                key = ("Bus", "灵衢总线带宽")
+                case_stats[key][1] += 1
+                if br.get("status") == "PASS":
+                    case_stats[key][0] += 1
+
+            def _timing_sort_key(item: Tuple[Tuple[str, str], float]):
+                ttype, cname = item[0]
+                if ttype == "HCCL":
+                    digits = "".join(ch for ch in cname if ch.isdigit())
+                    return (0, int(digits) if digits else 999, cname)
+                if ttype == "HIXL":
+                    order = {"单机双卡": 0, "同柜跨节点": 1, "跨柜跨节点": 2}
+                    return (1, order.get(cname, 9), cname)
+                return (2, 0, cname)
+
+            all_timing_keys = set(timing_map.keys()) | set(case_stats.keys())
+            timing_records = []
+            for (ttype, cname), sec in sorted(
+                [((k), timing_map.get(k, 0.0)) for k in all_timing_keys],
+                key=_timing_sort_key,
+            ):
+                passed_c, total_c = case_stats.get((ttype, cname), [0, 0])
+                timing_records.append(
+                    {
+                        "test_type": ttype,
+                        "case_name": cname,
+                        "elapsed_seconds": round(sec, 2),
+                        "elapsed_minutes": round(sec / 60.0, 2),
+                        "passed": passed_c,
+                        "total": total_c,
+                    }
+                )
+
+            meta = {
+                "run_id": run_id,
+                "start_time": start_dt.isoformat(timespec="seconds"),
+                "end_time": end_dt.isoformat(timespec="seconds"),
+                "duration_seconds": round((end_dt - start_dt).total_seconds(), 2),
+                "total_cabinets": len(cabinets),
+                "total_nodes": len(all_nodes),
+                "hccl_size_label": size_label,
+                "hccl_high_bw_record_size": str(hccl_cfg_m.get("high_bw_record_size", e_sz)),
+                "hccl_low_lat_record_size": str(hccl_cfg_m.get("low_lat_record_size", b_sz)),
+                "groups": [
+                    {
+                        "group_id": g.group_id,
+                        "hypercluster": g.hypercluster,
+                        "hyperinstance_group": g.hyperinstance_group,
+                        "cab_a": g.cab_a_id,
+                        "cab_b": g.cab_b_id,
+                        "cab_a_nodes": list(g.cab_a_nodes),
+                        "cab_b_nodes": list(g.cab_b_nodes),
+                        "nodes": g.all_nodes,
+                    }
+                    for g in groups
+                ],
+                "node_topology": node_meta,
+                "workers": {
+                    ip: {
+                        "hostname": w.get("hostname", ""),
+                        "ip": w.get("ip", ip),
+                        "default_iface": w.get("default_iface", ""),
+                        "hixl_so_replaced": w.get("hixl_so_replaced", False),
+                        "hixl_so_ldd": w.get("hixl_so_ldd", ""),
+                    }
+                    for ip, w in sorted(worker_info.items())
+                },
+                "config": cfg,
+            }
+            try:
+                paths = generate_reports(
+                    output_dir=run_dir,
+                    meta=meta,
+                    hccl_results=hccl_results,
+                    cluster_hccl_results=cluster_hccl_results,
+                    hixl_results=hixl_results,
+                    bus_results=bus_results,
+                    hccl_ops=cfg.get("hccl", {}).get("operators"),
+                    hixl_block_sizes=[b.strip() for b in str(cfg.get("hixl", {}).get("block_sizes", "")).split(",") if b.strip()],
+                    hixl_directions=cfg.get("hixl", {}).get("directions"),
+                    timing_records=timing_records,
+                )
+                log(f"Reports generated: {paths}")
+            except Exception as rexc:
+                log(f"ERROR generating reports: {rexc}\n{traceback.format_exc()}")
+
+            keep_on_fail = bool(cfg.get("keep_workers_on_failure", False))
+            if not standalone and k8s is not None:
+                if not (keep_on_fail and any_failure):
+                    log(f"Cleaning up {len(created_pods)} worker pods and secret {ssh_secret_name}...")
+                    for pname in created_pods:
+                        k8s.delete_pod(pname, grace_period=0)
+                    k8s.delete_secret(ssh_secret_name)
+                else:
+                    log("keep_workers_on_failure=true; leaving worker pods alive for debugging.")
+
+        return 1 if any_failure else 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+  k8s_client.py: |
+    #!/usr/bin/env python3
+    """Minimal Kubernetes REST API client using requests + in-cluster ServiceAccount."""
+    import base64
+    import os
+    import time
+    from typing import Any, Dict, List, Optional
+
+    import requests
+
+    SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+
+
+    class K8sAPIError(RuntimeError):
+        pass
+
+
+    class K8sClient:
+        def __init__(self, namespace: str = "default"):
+            self.namespace = namespace
+            host = os.environ.get("KUBERNETES_SERVICE_HOST", "")
+            port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+            if not host:
+                raise K8sAPIError("KUBERNETES_SERVICE_HOST is not set; must run inside a K8s Pod.")
+            self.base_url = f"https://{host}:{port}"
+            with open(SA_TOKEN_PATH, "r", encoding="utf-8") as f:
+                token = f.read().strip()
+            self.session = requests.Session()
+            self.session.headers.update({"Authorization": f"Bearer {token}"})
+            self.verify = SA_CA_PATH if os.path.exists(SA_CA_PATH) else False
+
+        def _req(self, method: str, path: str, expected=(200, 201), **kwargs) -> Dict[str, Any]:
+            url = f"{self.base_url}{path}"
+            resp = self.session.request(method, url, verify=self.verify, timeout=30, **kwargs)
+            if resp.status_code not in expected:
+                raise K8sAPIError(f"K8s API {method} {path} -> {resp.status_code}: {resp.text[:500]}")
+            if not resp.text:
+                return {}
+            return resp.json()
+
+        def list_nodes(self) -> List[Dict[str, Any]]:
+            return self._req("GET", "/api/v1/nodes").get("items", [])
+
+        def list_pods(self, all_namespaces: bool = True, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+            if all_namespaces:
+                return self._req("GET", "/api/v1/pods").get("items", [])
+            ns = namespace or self.namespace
+            return self._req("GET", f"/api/v1/namespaces/{ns}/pods").get("items", [])
+
+        def create_or_replace_secret(self, name: str, data_bytes: Dict[str, bytes], labels: Dict[str, str]) -> None:
+            body = {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": name, "namespace": self.namespace, "labels": labels},
+                "type": "Opaque",
+                "data": {k: base64.b64encode(v).decode("ascii") for k, v in data_bytes.items()},
+            }
+            try:
+                self._req("POST", f"/api/v1/namespaces/{self.namespace}/secrets", json=body)
+            except K8sAPIError as e:
+                if "409" in str(e):
+                    self._req("PUT", f"/api/v1/namespaces/{self.namespace}/secrets/{name}", json=body)
+                else:
+                    raise
+
+        def delete_secret(self, name: str) -> None:
+            try:
+                self._req(
+                    "DELETE",
+                    f"/api/v1/namespaces/{self.namespace}/secrets/{name}",
+                    expected=(200, 202, 404),
+                )
+            except Exception:
+                pass
+
+        def create_pod(self, pod_manifest: Dict[str, Any]) -> Dict[str, Any]:
+            return self._req("POST", f"/api/v1/namespaces/{self.namespace}/pods", json=pod_manifest)
+
+        def get_pod(self, name: str) -> Optional[Dict[str, Any]]:
+            resp = self.session.get(
+                f"{self.base_url}/api/v1/namespaces/{self.namespace}/pods/{name}",
+                verify=self.verify,
+                timeout=30,
+            )
+            if resp.status_code == 404:
+                return None
+            if resp.status_code != 200:
+                raise K8sAPIError(f"GET pod {name} -> {resp.status_code}: {resp.text[:300]}")
+            return resp.json()
+
+        def delete_pod(self, name: str, grace_period: int = 0) -> None:
+            try:
+                self._req(
+                    "DELETE",
+                    f"/api/v1/namespaces/{self.namespace}/pods/{name}?gracePeriodSeconds={grace_period}",
+                    expected=(200, 202, 404),
+                )
+            except Exception:
+                pass
+
+        def get_pod_logs(self, name: str, tail_lines: int = 80) -> str:
+            try:
+                resp = self.session.get(
+                    f"{self.base_url}/api/v1/namespaces/{self.namespace}/pods/{name}/log?tailLines={tail_lines}",
+                    verify=self.verify,
+                    timeout=15,
+                )
+                return resp.text if resp.status_code == 200 else f"<log fetch HTTP {resp.status_code}: {resp.text[:200]}>"
+            except Exception as e:
+                return f"<log fetch error: {e}>"
+
+        def wait_pods_running(self, pod_names: List[str], timeout_s: int = 600) -> Dict[str, str]:
+            """Wait until all named Pods reach Running+Ready (or fail). Returns {pod_name: pod_ip}."""
+            deadline = time.time() + timeout_s
+            ready_ips: Dict[str, str] = {}
+            while time.time() < deadline:
+                pending = []
+                for pname in pod_names:
+                    if pname in ready_ips:
+                        continue
+                    pod = self.get_pod(pname)
+                    if not pod:
+                        pending.append(pname)
+                        continue
+                    phase = pod.get("status", {}).get("phase", "")
+                    if phase in ("Failed", "Succeeded"):
+                        logs = self.get_pod_logs(pname, tail_lines=80)
+                        raise K8sAPIError(f"Worker Pod {pname} terminated unexpectedly in phase={phase}\n---WORKER LOGS---\n{logs}")
+                    if phase == "Running":
+                        cs = pod.get("status", {}).get("containerStatuses", [])
+                        if cs and cs[0].get("ready", False):
+                            ready_ips[pname] = pod.get("status", {}).get("podIP", "")
+                            continue
+                        # Even without readinessProbe, wait until container is running
+                        if cs and "running" in cs[0].get("state", {}):
+                            ready_ips[pname] = pod.get("status", {}).get("podIP", "")
+                            continue
+                    pending.append(pname)
+                if not pending:
+                    return ready_ips
+                print(f"[k8s] Waiting for {len(pending)} worker pods to start: {pending[:5]}...", flush=True)
+                time.sleep(5)
+            raise K8sAPIError(f"Timed out waiting for worker pods: {[p for p in pod_names if p not in ready_ips]}")
+
+
+    def build_worker_pod_spec(
+        pod_name: str,
+        node_name: str,
+        namespace: str,
+        image: str,
+        image_pull_secret: str,
+        ssh_secret_name: str,
+        scripts_cm_name: str,
+        ssh_port: int,
+        build_hccl: bool,
+        build_hixl: bool,
+        roce_switch: bool,
+        output_host_path: str,
+        npu_resource_name: str,
+        ub_resource_name: str,
+        npus_per_node: int,
+        run_id: str,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Build a privileged hostNetwork persistent Worker Pod bound to node_name."""
+        env = [
+            {"name": "BENCH_SSH_PORT", "value": str(ssh_port)},
+            {"name": "BENCH_BUILD_HCCL", "value": "true" if build_hccl else "false"},
+            {"name": "BENCH_BUILD_HIXL", "value": "true" if build_hixl else "false"},
+            {"name": "ROCE_SWITCH", "value": "true" if roce_switch else "false"},
+            {"name": "INSTALL_DIR", "value": "/usr/local/Ascend/ascend-toolkit/latest"},
+            {"name": "HCCL_SOCKET_FAMILY", "value": "AF_INET"},
+        ]
+        for k, v in (extra_env or {}).items():
+            env.append({"name": k, "value": str(v)})
+
+        volume_mounts = [
+            {"name": "ascend-driver", "mountPath": "/usr/local/Ascend/driver", "readOnly": True},
+            {"name": "npu-smi", "mountPath": "/usr/local/sbin/npu-smi", "readOnly": True},
+            {"name": "npu-smi", "mountPath": "/usr/local/bin/npu-smi", "readOnly": True},
+            {"name": "dcmi", "mountPath": "/usr/local/dcmi", "readOnly": True},
+            {"name": "ascend-install-info", "mountPath": "/etc/ascend_install.info", "readOnly": True},
+            {"name": "hccl-rootinfo-host", "mountPath": "/etc/hccl_rootinfo.json.host", "readOnly": True},
+            {"name": "dev-log", "mountPath": "/dev/log", "readOnly": True},
+            {"name": "hinic-log", "mountPath": "/var/log/hinic", "readOnly": True},
+            {"name": "host-lib64", "mountPath": "/host-lib64", "readOnly": True},
+            {"name": "host-usr-bin", "mountPath": "/host-usr-bin", "readOnly": True},
+            {"name": "topo-950", "mountPath": "/etc/cloud/topo/950", "readOnly": True},
+            {"name": "infiniband-dev", "mountPath": "/dev/infiniband"},
+            {"name": "infiniband-sys", "mountPath": "/sys/class/infiniband", "readOnly": True},
+            {"name": "libibverbs-d", "mountPath": "/etc/libibverbs.d", "readOnly": True},
+            {"name": "hiroce5", "mountPath": "/usr/local/bin/hiroce5", "readOnly": True},
+            {"name": "hinicadm5", "mountPath": "/usr/sbin/hinicadm5", "readOnly": True},
+            {"name": "localtime", "mountPath": "/etc/localtime", "readOnly": True},
+            {"name": "shared-output", "mountPath": output_host_path},
+            {"name": "bench-ssh", "mountPath": "/etc/bench-ssh", "readOnly": True},
+            {"name": "bench-scripts", "mountPath": "/etc/bench-scripts", "readOnly": True},
+            {"name": "dshm", "mountPath": "/dev/shm"},
+        ]
+
+        volumes = [
+            {"name": "ascend-driver", "hostPath": {"path": "/usr/local/Ascend/driver", "type": "Directory"}},
+            {"name": "npu-smi", "hostPath": {"path": "/usr/local/sbin/npu-smi", "type": "File"}},
+            {"name": "dcmi", "hostPath": {"path": "/usr/local/dcmi", "type": "Directory"}},
+            {"name": "ascend-install-info", "hostPath": {"path": "/etc/ascend_install.info", "type": "File"}},
+            {"name": "hccl-rootinfo-host", "hostPath": {"path": "/etc/hccl_rootinfo.json", "type": ""}},
+            {"name": "dev-log", "hostPath": {"path": "/dev/log", "type": ""}},
+            {"name": "hinic-log", "hostPath": {"path": "/var/log/hinic", "type": ""}},
+            {"name": "host-lib64", "hostPath": {"path": "/usr/lib64", "type": "Directory"}},
+            {"name": "host-usr-bin", "hostPath": {"path": "/usr/bin", "type": "Directory"}},
+            {"name": "topo-950", "hostPath": {"path": "/etc/cloud/topo/950", "type": ""}},
+            {"name": "infiniband-dev", "hostPath": {"path": "/dev/infiniband", "type": ""}},
+            {"name": "infiniband-sys", "hostPath": {"path": "/sys/class/infiniband", "type": ""}},
+            {"name": "libibverbs-d", "hostPath": {"path": "/etc/libibverbs.d", "type": ""}},
+            {"name": "hiroce5", "hostPath": {"path": "/usr/local/bin/hiroce5", "type": ""}},
+            {"name": "hinicadm5", "hostPath": {"path": "/usr/sbin/hinicadm5", "type": ""}},
+            {"name": "localtime", "hostPath": {"path": "/etc/localtime", "type": "File"}},
+            {"name": "shared-output", "hostPath": {"path": output_host_path, "type": "DirectoryOrCreate"}},
+            {"name": "bench-ssh", "secret": {"secretName": ssh_secret_name, "defaultMode": 0o600}},
+            {"name": "bench-scripts", "configMap": {"name": scripts_cm_name, "defaultMode": 0o755}},
+            {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "64Gi"}},
+        ]
+
+        resources: Dict[str, Any] = {
+            "limits": {npu_resource_name: str(npus_per_node)},
+            "requests": {npu_resource_name: str(npus_per_node)},
+        }
+        if ub_resource_name:
+            resources["limits"][ub_resource_name] = str(npus_per_node)
+            resources["requests"][ub_resource_name] = str(npus_per_node)
+
+        pod_spec: Dict[str, Any] = {
+            "nodeName": node_name,
+            "restartPolicy": "Never",
+            "hostNetwork": True,
+            "hostIPC": True,
+            "dnsPolicy": "ClusterFirstWithHostNet",
+            "tolerations": [{"operator": "Exists"}],
+            "containers": [
+                {
+                    "name": "worker",
+                    "image": image,
+                    "imagePullPolicy": "IfNotPresent",
+                    "command": ["/bin/bash", "/etc/bench-scripts/worker_init.sh"],
+                    "env": env,
+                    "resources": resources,
+                    "securityContext": {"privileged": True, "runAsUser": 0},
+                    "volumeMounts": volume_mounts,
+                }
+            ],
+            "volumes": volumes,
+        }
+        if image_pull_secret:
+            pod_spec["imagePullSecrets"] = [{"name": image_pull_secret}]
+
+        return {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": pod_name,
+                "namespace": namespace,
+                "labels": {
+                    "app": "ascend950dt-stress-bench",
+                    "role": "worker",
+                    "run-id": run_id,
+                },
+            },
+            "spec": pod_spec,
+        }
+  matrix.py: |
+    #!/usr/bin/env python3
+    """Topology grouping and test-matrix builders for Ascend 950DT stress benchmarks."""
+    from dataclasses import dataclass, field
+    from typing import Dict, List, Optional, Tuple
+
+
+    @dataclass
+    class GroupSpec:
+        group_id: str
+        cab_a_id: str
+        cab_a_nodes: List[str]
+        cab_b_id: str = ""
+        cab_b_nodes: List[str] = field(default_factory=list)
+        group_idx: int = 0
+        hypercluster: str = ""
+        hyperinstance_group: str = ""
+
+        @property
+        def all_nodes(self) -> List[str]:
+            return list(self.cab_a_nodes) + list(self.cab_b_nodes)
+
+        def node_label(self, ip: str) -> str:
+            try:
+                idx = self.all_nodes.index(ip)
+                return f"节点{idx}"
+            except ValueError:
+                return ip
+
+        def node_display(self, ip: str) -> str:
+            try:
+                idx = self.all_nodes.index(ip)
+                return f"节点{idx}({ip})"
+            except ValueError:
+                return ip
+
+        def cab_node_label(self, ip: str) -> str:
+            if ip in self.cab_a_nodes:
+                return f"柜{self.group_idx * 2}-节点{self.cab_a_nodes.index(ip)}"
+            if ip in self.cab_b_nodes:
+                return f"柜{self.group_idx * 2 + 1}-节点{self.cab_b_nodes.index(ip)}"
+            return ip
+
+        def cab_node_display(self, ip: str) -> str:
+            if ip in self.cab_a_nodes:
+                return f"柜{self.group_idx * 2}-节点{self.cab_a_nodes.index(ip)}({ip})"
+            if ip in self.cab_b_nodes:
+                return f"柜{self.group_idx * 2 + 1}-节点{self.cab_b_nodes.index(ip)}({ip})"
+            return ip
+
+
+    @dataclass
+    class HcclCombo:
+        combo_id: str
+        group_id: str
+        scale: int
+        wave_name: str
+        scope: str  # intra | inter | single | extra | cluster
+        nodes: List[str]
+        display_nodes: str
+
+
+    HIXL_DIRECTION_META: Dict[str, Tuple[str, str, str, str]] = {
+        "D2rD": ("device", "device", "write", "Device 写往远程 Device"),
+        "rD2D": ("device", "device", "read", "从远程 Device 读回 Device"),
+        "D2rH": ("device", "host", "write", "Device 写往远程 Host"),
+        "rH2D": ("device", "host", "read", "从远程 Host 读回 Device"),
+        "H2rH": ("host", "host", "write", "Host 写往远程 Host"),
+        "rH2H": ("host", "host", "read", "从远程 Host 读回 Host"),
+        "H2rD": ("host", "device", "write", "Host 写往远程 Device"),
+        "rD2H": ("host", "device", "read", "从远程 Device 读回 Host"),
+    }
+
+    def _cpu_for_npu(dev: int) -> int:
+        return 0 if int(dev) < 4 else 1
+
+
+    # v3-1 NPU pair sets for D2rD / rD2D full-8-card coverage
+    SINGLE_CROSS_NPU_PAIRS: List[Tuple[int, int]] = [(0, 4), (1, 5), (2, 6), (3, 7)]
+    SINGLE_SAME_NPU_PAIRS: List[Tuple[int, int]] = [(0, 1), (2, 3), (4, 5), (6, 7)]
+    DUAL_SAME_NPU_PAIRS: List[Tuple[int, int]] = [(i, i) for i in range(8)]
+    DUAL_CROSS_NPU_PAIRS: List[Tuple[int, int]] = [(0, 4), (1, 5), (2, 6), (3, 7), (4, 0), (5, 1), (6, 2), (7, 3)]
+
+    # Host-involved representative patterns (10 each):
+    # (direction, client_ep_label, server_ep_label, init_dev, init_cpu, target_dev, target_cpu)
+    SINGLE_HOST_PATTERNS: List[Tuple[str, str, str, int, int, int, int]] = [
+        ("D2rH", "NPU0", "CPU0", 0, 0, 1, 0),
+        ("D2rH", "NPU4", "CPU0", 4, 1, 0, 0),
+        ("rH2D", "NPU0", "CPU0", 0, 0, 1, 0),
+        ("rH2D", "NPU4", "CPU0", 4, 1, 0, 0),
+        ("H2rH", "CPU0", "CPU1", 0, 0, 4, 1),
+        ("rH2H", "CPU0", "CPU1", 0, 0, 4, 1),
+        ("H2rD", "CPU0", "NPU0", 1, 0, 0, 0),
+        ("H2rD", "CPU0", "NPU4", 0, 0, 4, 1),
+        ("rD2H", "CPU0", "NPU0", 1, 0, 0, 0),
+        ("rD2H", "CPU0", "NPU4", 0, 0, 4, 1),
+    ]
+
+    DUAL_HOST_PATTERNS: List[Tuple[str, str, str, int, int, int, int]] = [
+        ("D2rH", "NPU0", "CPU0", 0, 0, 0, 0),
+        ("D2rH", "NPU4", "CPU0", 4, 1, 0, 0),
+        ("rH2D", "NPU0", "CPU0", 0, 0, 0, 0),
+        ("rH2D", "NPU4", "CPU0", 4, 1, 0, 0),
+        ("H2rH", "CPU0", "CPU0", 0, 0, 0, 0),
+        ("rH2H", "CPU0", "CPU0", 0, 0, 0, 0),
+        ("H2rD", "CPU0", "NPU0", 0, 0, 0, 0),
+        ("H2rD", "CPU0", "NPU4", 0, 0, 4, 1),
+        ("rD2H", "CPU0", "NPU0", 0, 0, 0, 0),
+        ("rD2H", "CPU0", "NPU4", 0, 0, 4, 1),
+    ]
+
+
+    def _build_single_patterns(npu_pairs: List[Tuple[int, int]]) -> List[Tuple[str, str, str, int, int, int, int]]:
+        pats: List[Tuple[str, str, str, int, int, int, int]] = []
+        for d in ("D2rD", "rD2D"):
+            for d1, d2 in npu_pairs:
+                pats.append((d, f"NPU{d1}", f"NPU{d2}", d1, _cpu_for_npu(d1), d2, _cpu_for_npu(d2)))
+        pats.extend(SINGLE_HOST_PATTERNS)
+        return pats
+
+
+    def _build_dual_patterns(npu_pairs: List[Tuple[int, int]]) -> List[Tuple[str, str, str, int, int, int, int]]:
+        pats: List[Tuple[str, str, str, int, int, int, int]] = []
+        for d in ("D2rD", "rD2D"):
+            for d1, d2 in npu_pairs:
+                pats.append((d, f"NPU{d1}", f"NPU{d2}", d1, _cpu_for_npu(d1), d2, _cpu_for_npu(d2)))
+        pats.extend(DUAL_HOST_PATTERNS)
+        return pats
+
+
+    # Legacy aliases (kept for compatibility if imported externally)
+    SINGLE_NODE_PATTERNS = _build_single_patterns(SINGLE_CROSS_NPU_PAIRS)
+    DUAL_NODE_PATTERNS = _build_dual_patterns(DUAL_SAME_NPU_PAIRS)
+
+
+    @dataclass
+    class HixlCase:
+        case_id: str
+        group_id: str
+        subset: str  # 1node | 2node_intra | 2node_inter
+        subclass: str  # 单机双卡 | 同柜跨节点 | 跨柜跨节点
+        wave_name: str
+        scope: str  # single | intra | inter
+        pattern_idx: int
+        pair_idx: int
+        direction: str
+        initiator_mem: str
+        target_mem: str
+        op: str
+        meaning: str
+        sync_mode: str  # sync | async
+        async_batch_num: int  # 1 | 2 | 4
+        sync_label: str  # 同步 | 异步(1) | 异步(2) | 异步(4)
+        client_label: str
+        server_label: str
+        display_name: str
+        target_node: str
+        target_dev: int
+        target_cpu: int
+        init_node: str
+        init_dev: int
+        init_cpu: int
+
+
+    @dataclass
+    class BusCase:
+        case_id: str
+        group_id: str
+        category: str
+        op: str  # D2H | H2D | D2D
+        scene: str
+        node_a: str
+        node_b: str
+        pairs: List[Tuple[int, int]]  # [(init_dev, target_dev), ...]
+        remark: str
+
+
+    def split_into_2cab_groups(cabinets_map: Dict[str, List[str]]) -> List[GroupSpec]:
+        """Pair cabinets 2-by-2 (preserving sorted cabinet ID order) into GroupSpec list."""
+        cab_ids = sorted(cabinets_map.keys())
+        groups: List[GroupSpec] = []
+        idx = 0
+        g_num = 0
+        while idx < len(cab_ids):
+            cab_a = cab_ids[idx]
+            nodes_a = list(cabinets_map[cab_a])
+            if idx + 1 < len(cab_ids):
+                cab_b = cab_ids[idx + 1]
+                nodes_b = list(cabinets_map[cab_b])
+                groups.append(
+                    GroupSpec(
+                        group_id=f"group-{g_num:02d}",
+                        cab_a_id=cab_a,
+                        cab_a_nodes=nodes_a,
+                        cab_b_id=cab_b,
+                        cab_b_nodes=nodes_b,
+                        group_idx=g_num,
+                    )
+                )
+                idx += 2
+            else:
+                groups.append(
+                    GroupSpec(
+                        group_id=f"group-{g_num:02d}",
+                        cab_a_id=cab_a,
+                        cab_a_nodes=nodes_a,
+                        group_idx=g_num,
+                    )
+                )
+                idx += 1
+            g_num += 1
+        return groups
+
+
+    def group_k8s_nodes_by_labels(
+        k8s_nodes: List[Dict],
+        requested_nodes: Optional[List[str]] = None,
+        topo_cfg: Optional[Dict] = None,
+        busy_nodes: Optional[set] = None,
+    ) -> Dict:
+        """
+        Group Kubernetes nodes by 3-level Volcano topology labels:
+          1. volcano.sh/hypercluster         (same parameter-plane RoCE network)
+          2. volcano.sh/hyperinstance-group  (same L2 supernode/hyper-plane UB domain)
+          3. volcano.sh/hypernode            (same L1 cabinet / 8-node domain)
+
+        2-cabinet GroupSpec pairs are formed STRICTLY within the same L2 domain
+        (volcano.sh/hyperinstance-group) so UB tests never cross L2 boundaries.
+        """
+        cfg = topo_cfg or {}
+        hc_label = cfg.get("hypercluster_label", "volcano.sh/hypercluster")
+        l2_label = cfg.get("hyperinstance_group_label", "volcano.sh/hyperinstance-group")
+        l2_fallback = cfg.get("hyperinstance_group_fallback_label", cfg.get("superpod_label", "network.scitix.ai/pod"))
+        l1_label = cfg.get("cabinet_label", "volcano.sh/hypernode")
+        l1_fallback = cfg.get("cabinet_fallback_label", "network.scitix.ai/unit")
+        chip_label = cfg.get("chip_label", "node.kubernetes.io/npu.chip.name")
+        chip_value = cfg.get("chip_value", "Ascend950DT")
+        only_free = bool(cfg.get("only_free_nodes", True))
+        busy = set(busy_nodes or ())
+
+        filter_hc = str(cfg.get("hypercluster", "") or "").strip()
+        filter_l2 = str(cfg.get("hyperinstance_group", "") or cfg.get("superpod_id", "") or "").strip()
+        filter_cabs = set(cfg.get("cabinets", []) or [])
+        max_cabinets = int(cfg.get("max_cabinets", 0) or 0)
+
+        by_name: Dict[str, Dict] = {}
+        by_ip: Dict[str, Dict] = {}
+        for n in k8s_nodes:
+            name = n["metadata"]["name"]
+            by_name[name] = n
+            for addr in n.get("status", {}).get("addresses", []):
+                if addr.get("type") == "InternalIP" and addr.get("address"):
+                    by_ip[addr["address"]] = n
+
+        def _node_ip(n: Dict) -> str:
+            for addr in n.get("status", {}).get("addresses", []):
+                if addr.get("type") == "InternalIP" and addr.get("address"):
+                    return addr["address"]
+            return n["metadata"]["name"]
+
+        def _is_ready(n: Dict) -> bool:
+            conds = {c["type"]: c["status"] for c in n.get("status", {}).get("conditions", [])}
+            return conds.get("Ready") == "True"
+
+        selected: List[Dict] = []
+        if requested_nodes:
+            missing: List[str] = []
+            not_ready: List[str] = []
+            busy_hit: List[str] = []
+            seen_names = set()
+            for entry in requested_nodes:
+                key = str(entry).strip()
+                if not key:
+                    continue
+                n = by_name.get(key) or by_ip.get(key)
+                if not n:
+                    missing.append(key)
+                    continue
+                nname = n["metadata"]["name"]
+                if nname in seen_names:
+                    continue
+                seen_names.add(nname)
+                if not _is_ready(n):
+                    not_ready.append(nname)
+                if only_free and nname in busy:
+                    busy_hit.append(nname)
+                selected.append(n)
+            if missing:
+                raise RuntimeError(f"Requested node(s) not found in Kubernetes cluster: {missing}")
+            if not_ready:
+                raise RuntimeError(f"Requested node(s) are not Ready: {not_ready}")
+            if busy_hit:
+                raise RuntimeError(
+                    f"Requested node(s) have active NPU workloads (set topology.only_free_nodes=false to bypass): {busy_hit}"
+                )
+        else:
+            for name in sorted(by_name.keys()):
+                n = by_name[name]
+                lbls = n.get("metadata", {}).get("labels", {})
+                if chip_label and chip_value and lbls.get(chip_label) != chip_value:
+                    continue
+                if not _is_ready(n):
+                    continue
+                if only_free and name in busy:
+                    continue
+                hc_val = lbls.get(hc_label) or ""
+                l2_val = lbls.get(l2_label) or lbls.get(l2_fallback) or ""
+                l1_val = lbls.get(l1_label) or lbls.get(l1_fallback) or ""
+                if filter_hc and hc_val != filter_hc:
+                    continue
+                if filter_l2 and l2_val != filter_l2:
+                    continue
+                if filter_cabs and l1_val not in filter_cabs:
+                    continue
+                if not l1_val:
+                    continue
+                selected.append(n)
+
+        if not selected:
+            raise RuntimeError("No eligible Ascend950DT nodes found matching node list / topology filters.")
+
+        # Preserve input ordering within each cabinet when requested_nodes is given
+        preserve_order = bool(requested_nodes)
+        hierarchy: Dict[str, Dict[str, Dict[str, List[str]]]] = {}
+        node_meta: Dict[str, Dict] = {}
+        hc_domains: Dict[str, List[str]] = {}
+        l2_domains: Dict[str, List[str]] = {}
+        cabinets: Dict[str, List[str]] = {}
+
+        for n in selected:
+            name = n["metadata"]["name"]
+            lbls = n.get("metadata", {}).get("labels", {})
+            hc_id = lbls.get(hc_label) or "default-hc"
+            l2_id = lbls.get(l2_label) or lbls.get(l2_fallback) or "default-l2"
+            l1_id = lbls.get(l1_label) or lbls.get(l1_fallback) or "default-l1"
+            node_meta[name] = {
+                "node_name": name,
+                "ip": _node_ip(n),
+                "hypercluster": hc_id,
+                "hyperinstance_group": l2_id,
+                "hypernode": l1_id,
+                "ready": _is_ready(n),
+                "busy": name in busy,
+            }
+            hierarchy.setdefault(hc_id, {}).setdefault(l2_id, {}).setdefault(l1_id, []).append(name)
+
+        # Apply max_cabinets across sorted (hc, l2, l1) cabinet slots when auto-discovering
+        cab_order: List[Tuple[str, str, str]] = []
+        for hc_id in sorted(hierarchy.keys()):
+            for l2_id in sorted(hierarchy[hc_id].keys()):
+                l1_keys = list(hierarchy[hc_id][l2_id].keys()) if preserve_order else sorted(hierarchy[hc_id][l2_id].keys())
+                for l1_id in l1_keys:
+                    cab_order.append((hc_id, l2_id, l1_id))
+        if not preserve_order and max_cabinets > 0:
+            cab_order = cab_order[:max_cabinets]
+
+        kept_cabs = set(cab_order)
+        groups: List[GroupSpec] = []
+        g_num = 0
+        # Pair L1 cabinets 2-by-2 STRICTLY within each (hypercluster, hyperinstance-group) domain
+        grouped_l2_cabs: Dict[Tuple[str, str], List[Tuple[str, List[str]]]] = {}
+        for hc_id, l2_id, l1_id in cab_order:
+            if (hc_id, l2_id, l1_id) not in kept_cabs:
+                continue
+            ns = list(hierarchy[hc_id][l2_id][l1_id])
+            if not preserve_order:
+                ns.sort()
+            cabinets[l1_id] = ns
+            hc_domains.setdefault(hc_id, []).extend(ns)
+            l2_domains.setdefault(l2_id, []).extend(ns)
+            grouped_l2_cabs.setdefault((hc_id, l2_id), []).append((l1_id, ns))
+
+        for (hc_id, l2_id), l1_list in grouped_l2_cabs.items():
+            idx = 0
+            while idx < len(l1_list):
+                cab_a, nodes_a = l1_list[idx]
+                if idx + 1 < len(l1_list):
+                    cab_b, nodes_b = l1_list[idx + 1]
+                    groups.append(
+                        GroupSpec(
+                            group_id=f"group-{g_num:02d}",
+                            cab_a_id=cab_a,
+                            cab_a_nodes=nodes_a,
+                            cab_b_id=cab_b,
+                            cab_b_nodes=nodes_b,
+                            group_idx=g_num,
+                            hypercluster=hc_id,
+                            hyperinstance_group=l2_id,
+                        )
+                    )
+                    idx += 2
+                else:
+                    groups.append(
+                        GroupSpec(
+                            group_id=f"group-{g_num:02d}",
+                            cab_a_id=cab_a,
+                            cab_a_nodes=nodes_a,
+                            group_idx=g_num,
+                            hypercluster=hc_id,
+                            hyperinstance_group=l2_id,
+                        )
+                    )
+                    idx += 1
+                g_num += 1
+
+        return {
+            "groups": groups,
+            "node_meta": node_meta,
+            "hc_domains": hc_domains,
+            "l2_domains": l2_domains,
+            "cabinets": cabinets,
+        }
+
+
+    def _fmt_nodes(group: GroupSpec, nodes: List[str]) -> str:
+        return "、".join(group.node_display(n) for n in nodes)
+
+
+    def build_hccl_waves(group: GroupSpec, scales: List[int]) -> List[Tuple[str, bool, List[HcclCombo]]]:
+        """
+        Build disjoint parallel waves for HCCL inside a 2-cabinet (up to 16-node) group.
+        Returns list of (wave_name, is_inter_cabinet, [HcclCombo, ...]).
+
+        Rules for 2 cabinets (A: 0..7, B: 8..15):
+          - 1 node:  16 combos (0..15)
+          - 2 nodes: intra (0,1)(2,3)(4,5)(6,7)(8,9)(10,11)(12,13)(14,15)
+                     inter (0,8)(1,9)...(7,15)
+          - 4 nodes: intra (0..3)(4..7)(8..11)(12..15)
+                     inter (0,1,8,9)(2,3,10,11)(4,5,12,13)(6,7,14,15)
+          - 8 nodes: intra (0..7)(8..15)
+                     inter (0..3,8..11)(4..7,12..15)
+          - 16 nodes: inter (0..15)
+        """
+        a = group.cab_a_nodes
+        b = group.cab_b_nodes
+        waves: List[Tuple[str, bool, List[HcclCombo]]] = []
+
+        for scale in sorted(set(int(s) for s in scales)):
+            if scale == 1:
+                combos = []
+                for n in group.all_nodes:
+                    combos.append(
+                        HcclCombo(
+                            combo_id=f"{group.group_id}_1n_{group.node_label(n)}",
+                            group_id=group.group_id,
+                            scale=1,
+                            wave_name="1node",
+                            scope="single",
+                            nodes=[n],
+                            display_nodes=_fmt_nodes(group, [n]),
+                        )
+                    )
+                if combos:
+                    waves.append(("1node", False, combos))
+            elif scale in (2, 4, 8):
+                half = scale // 2
+                intra_combos: List[HcclCombo] = []
+                for cab_nodes in (a, b):
+                    for i in range(0, len(cab_nodes) - scale + 1, scale):
+                        sub = cab_nodes[i : i + scale]
+                        intra_combos.append(
+                            HcclCombo(
+                                combo_id=f"{group.group_id}_{scale}n_intra_{len(intra_combos)}",
+                                group_id=group.group_id,
+                                scale=scale,
+                                wave_name=f"{scale}node_intra",
+                                scope="intra",
+                                nodes=sub,
+                                display_nodes=_fmt_nodes(group, sub),
+                            )
+                        )
+                if intra_combos:
+                    waves.append((f"{scale}node_intra", False, intra_combos))
+
+                inter_combos: List[HcclCombo] = []
+                min_len = min(len(a), len(b))
+                for i in range(0, min_len - half + 1, half):
+                    sub = a[i : i + half] + b[i : i + half]
+                    inter_combos.append(
+                        HcclCombo(
+                            combo_id=f"{group.group_id}_{scale}n_inter_{len(inter_combos)}",
+                            group_id=group.group_id,
+                            scale=scale,
+                            wave_name=f"{scale}node_inter",
+                            scope="inter",
+                            nodes=sub,
+                            display_nodes=_fmt_nodes(group, sub),
+                        )
+                    )
+                if inter_combos:
+                    waves.append((f"{scale}node_inter", True, inter_combos))
+            elif scale == 16:
+                if len(group.all_nodes) >= 16:
+                    sub = group.all_nodes[:16]
+                    waves.append(
+                        (
+                            "16node",
+                            True,
+                            [
+                                HcclCombo(
+                                    combo_id=f"{group.group_id}_16n_all",
+                                    group_id=group.group_id,
+                                    scale=16,
+                                    wave_name="16node",
+                                    scope="inter",
+                                    nodes=sub,
+                                    display_nodes=_fmt_nodes(group, sub),
+                                )
+                            ],
+                        )
+                    )
+        return waves
+
+
+    def build_extra_hccl_combos(
+        all_nodes: List[str],
+        extra_scales: List[int],
+    ) -> List[HcclCombo]:
+        """Build extra full-op HCCL combos (e.g. 24-node, 32-node) when cluster has enough nodes."""
+        combos: List[HcclCombo] = []
+        for scale in sorted(set(int(s) for s in (extra_scales or []))):
+            if scale >= 2 and len(all_nodes) >= scale:
+                sub = list(all_nodes[:scale])
+                display_nodes = "、".join(f"节点{i}({ip})" for i, ip in enumerate(sub))
+                combos.append(
+                    HcclCombo(
+                        combo_id=f"extra_{scale}n_all",
+                        group_id="cluster",
+                        scale=scale,
+                        wave_name=f"{scale}node",
+                        scope="extra",
+                        nodes=sub,
+                        display_nodes=display_nodes,
+                    )
+                )
+        return combos
+
+
+    def build_cluster_hccl_combo(
+        all_nodes: List[str],
+        num_cabinets: int,
+        force: bool = False,
+        already_covered_scales: Optional[List[int]] = None,
+    ) -> Optional[HcclCombo]:
+        """Return full-cluster HCCL combo when total cabinets > 2 (or forced with >= 2 nodes)."""
+        n = len(all_nodes)
+        if not force and already_covered_scales and n in set(int(s) for s in already_covered_scales):
+            return None
+        if (num_cabinets > 2 or force) and n >= 2:
+            display_nodes = (
+                "、".join(f"节点{i}({ip})" for i, ip in enumerate(all_nodes))
+                if n <= 32
+                else f"全集群{n}节点({num_cabinets}柜: {all_nodes[0]}..{all_nodes[-1]})"
+            )
+            return HcclCombo(
+                combo_id=f"cluster_{n}n_all",
+                group_id="cluster",
+                scale=n,
+                wave_name=f"cluster_{n}node",
+                scope="cluster",
+                nodes=list(all_nodes),
+                display_nodes=display_nodes,
+            )
+        return None
+
+
+    def build_hixl_waves(
+        group: GroupSpec,
+        subsets: List[str],
+        directions: Optional[List[str]] = None,
+        sync_modes: Optional[List[str]] = None,
+        async_batch_nums: Optional[List[int]] = None,
+    ) -> List[Tuple[str, bool, List[HixlCase]]]:
+        """
+        Build HIXL point-to-point bandwidth waves matching D:\\昇腾950DT 灵衢带宽测试 v3-1.xlsx:
+          - 1node (单机双卡):       D2rD/rD2D cover all 8 NPUs (4 pairs/node: cabA cross-socket, cabB same-socket)
+                                    + 10 host patterns = 18 patterns x 4 modes = 72/node (1,152 per 2-cab group)
+          - 2node_intra (同柜跨节点): D2rD/rD2D cover all 8 NPUs (8 pairs/node-pair: cabA same-NPU, cabB cross-socket)
+                                    + 10 host patterns = 26 patterns x 4 modes = 104/pair (832 per 2-cab group)
+          - 2node_inter (跨柜跨节点): first half pairs same-NPU, second half pairs cross-socket
+                                    = 26 patterns x 4 modes = 104/pair (832 per 2-cab group)
+          Total for 2-cabinet (16-node) group: 2,816 cases.
+        """
+        waves: List[Tuple[str, bool, List[HixlCase]]] = []
+        a = group.cab_a_nodes
+        b = group.cab_b_nodes
+        dir_filter = set(directions) if directions else None
+        s_modes = sync_modes if sync_modes is not None else ["sync", "async"]
+        b_nums = [int(x) for x in (async_batch_nums if async_batch_nums is not None else [1, 2, 4])]
+
+        mode_variants: List[Tuple[str, int, str]] = []
+        if "sync" in s_modes:
+            mode_variants.append(("sync", 1, "同步"))
+        if "async" in s_modes:
+            for bn in b_nums:
+                mode_variants.append(("async", bn, f"异步({bn})"))
+        if not mode_variants:
+            return waves
+
+        single_cross = _build_single_patterns(SINGLE_CROSS_NPU_PAIRS)
+        single_same = _build_single_patterns(SINGLE_SAME_NPU_PAIRS)
+        dual_same = _build_dual_patterns(DUAL_SAME_NPU_PAIRS)
+        dual_cross = _build_dual_patterns(DUAL_CROSS_NPU_PAIRS)
+
+        if "1node" in subsets and group.all_nodes:
+            per_node_entries = [(n, single_cross) for n in a] + [(n, single_same) for n in b]
+            max_pats = len(single_cross)
+            for p_idx in range(max_pats):
+                for smode, bnum, slabel in mode_variants:
+                    cases: List[HixlCase] = []
+                    for pair_idx, (n, pat_list) in enumerate(per_node_entries):
+                        direction, c_ep, s_ep, i_dev, i_cpu, t_dev, t_cpu = pat_list[p_idx]
+                        if dir_filter and direction not in dir_filter:
+                            continue
+                        init_mem, tgt_mem, op_type, meaning = HIXL_DIRECTION_META[direction]
+                        cab_lbl = group.cab_node_display(n)
+                        c_lbl = f"{cab_lbl}-{c_ep}"
+                        s_lbl = f"{cab_lbl}-{s_ep}"
+                        cases.append(
+                            HixlCase(
+                                case_id=f"{group.group_id}_hixl_1node_n{pair_idx:02d}_p{p_idx:02d}_{smode}{bnum}",
+                                group_id=group.group_id,
+                                subset="1node",
+                                subclass="单机双卡",
+                                wave_name=f"hixl_1node_p{p_idx:02d}_{smode}{bnum}",
+                                scope="single",
+                                pattern_idx=p_idx,
+                                pair_idx=pair_idx,
+                                direction=direction,
+                                initiator_mem=init_mem,
+                                target_mem=tgt_mem,
+                                op=op_type,
+                                meaning=meaning,
+                                sync_mode=smode,
+                                async_batch_num=bnum,
+                                sync_label=slabel,
+                                client_label=c_lbl,
+                                server_label=s_lbl,
+                                display_name=f"{c_lbl} -> {s_lbl}",
+                                target_node=n,
+                                target_dev=t_dev,
+                                target_cpu=t_cpu,
+                                init_node=n,
+                                init_dev=i_dev,
+                                init_cpu=i_cpu,
+                            )
+                        )
+                    if cases:
+                        waves.append((f"hixl_1node_p{p_idx:02d}_{smode}{bnum}", False, cases))
+
+        def _emit_dual_subset(
+            subset_key: str,
+            subclass_name: str,
+            scope_name: str,
+            is_inter: bool,
+            pair_entries: List[Tuple[str, str, List[Tuple[str, str, str, int, int, int, int]]]],
+        ) -> None:
+            if not pair_entries:
+                return
+            max_pats = len(dual_same)
+            for p_idx in range(max_pats):
+                for smode, bnum, slabel in mode_variants:
+                    cases: List[HixlCase] = []
+                    for pair_idx, (n1, n2, pat_list) in enumerate(pair_entries):
+                        direction, c_ep, s_ep, i_dev, i_cpu, t_dev, t_cpu = pat_list[p_idx]
+                        if dir_filter and direction not in dir_filter:
+                            continue
+                        init_mem, tgt_mem, op_type, meaning = HIXL_DIRECTION_META[direction]
+                        c_lbl = f"{group.cab_node_display(n1)}-{c_ep}"
+                        s_lbl = f"{group.cab_node_display(n2)}-{s_ep}"
+                        cases.append(
+                            HixlCase(
+                                case_id=f"{group.group_id}_hixl_{subset_key}_n{pair_idx:02d}_p{p_idx:02d}_{smode}{bnum}",
+                                group_id=group.group_id,
+                                subset=subset_key,
+                                subclass=subclass_name,
+                                wave_name=f"hixl_{subset_key}_p{p_idx:02d}_{smode}{bnum}",
+                                scope=scope_name,
+                                pattern_idx=p_idx,
+                                pair_idx=pair_idx,
+                                direction=direction,
+                                initiator_mem=init_mem,
+                                target_mem=tgt_mem,
+                                op=op_type,
+                                meaning=meaning,
+                                sync_mode=smode,
+                                async_batch_num=bnum,
+                                sync_label=slabel,
+                                client_label=c_lbl,
+                                server_label=s_lbl,
+                                display_name=f"{c_lbl} -> {s_lbl}",
+                                target_node=n2,
+                                target_dev=t_dev,
+                                target_cpu=t_cpu,
+                                init_node=n1,
+                                init_dev=i_dev,
+                                init_cpu=i_cpu,
+                            )
+                        )
+                    if cases:
+                        waves.append((f"hixl_{subset_key}_p{p_idx:02d}_{smode}{bnum}", is_inter, cases))
+
+        if "2node_intra" in subsets:
+            intra_entries: List[Tuple[str, str, List[Tuple[str, str, str, int, int, int, int]]]] = []
+            for i in range(0, len(a) - 1, 2):
+                intra_entries.append((a[i], a[i + 1], dual_same))
+            for i in range(0, len(b) - 1, 2):
+                intra_entries.append((b[i], b[i + 1], dual_cross))
+            _emit_dual_subset("2node_intra", "同柜跨节点", "intra", False, intra_entries)
+
+        if "2node_inter" in subsets:
+            inter_pairs = [(a[i], b[i]) for i in range(min(len(a), len(b)))]
+            half = (len(inter_pairs) + 1) // 2
+            inter_entries = [
+                (n1, n2, dual_same if idx < half else dual_cross)
+                for idx, (n1, n2) in enumerate(inter_pairs)
+            ]
+            _emit_dual_subset("2node_inter", "跨柜跨节点", "inter", True, inter_entries)
+
+        return waves
+
+
+    def build_bus_cases(group: GroupSpec) -> List[BusCase]:
+        """Build Sheet1 bus bandwidth cases (D2H, H2D, single/dual-node D2D)."""
+        cases: List[BusCase] = []
+        if not group.all_nodes:
+            return cases
+        n0 = group.all_nodes[0]
+        cases.extend(
+            [
+                BusCase(
+                    case_id=f"{group.group_id}_bus_d2h_1npu",
+                    group_id=group.group_id,
+                    category="灵衢总线带宽",
+                    op="D2H",
+                    scene="单机1个NPU",
+                    node_a=n0,
+                    node_b=n0,
+                    pairs=[(0, 0)],
+                    remark="同一个NPU节点内选1个NPU，NPU0-->CPU",
+                ),
+                BusCase(
+                    case_id=f"{group.group_id}_bus_h2d_1npu",
+                    group_id=group.group_id,
+                    category="灵衢总线带宽",
+                    op="H2D",
+                    scene="单机1个NPU",
+                    node_a=n0,
+                    node_b=n0,
+                    pairs=[(0, 0)],
+                    remark="同一个NPU节点内选1个NPU，CPU-->NPU0",
+                ),
+                BusCase(
+                    case_id=f"{group.group_id}_bus_d2d_1n_2npu",
+                    group_id=group.group_id,
+                    category="灵衢总线带宽",
+                    op="D2D",
+                    scene="单机2个NPU",
+                    node_a=n0,
+                    node_b=n0,
+                    pairs=[(0, 1)],
+                    remark="同一个NPU节点内选2个NPU，NPU0-->NPU1互打",
+                ),
+                BusCase(
+                    case_id=f"{group.group_id}_bus_d2d_1n_4npu",
+                    group_id=group.group_id,
+                    category="灵衢总线带宽",
+                    op="D2D",
+                    scene="单机4个NPU",
+                    node_a=n0,
+                    node_b=n0,
+                    pairs=[(0, 1), (2, 3)],
+                    remark="同一个NPU节点内选4个NPU，NPU0-->NPU1互打、NPU2-->NPU3互打",
+                ),
+                BusCase(
+                    case_id=f"{group.group_id}_bus_d2d_1n_8npu",
+                    group_id=group.group_id,
+                    category="灵衢总线带宽",
+                    op="D2D",
+                    scene="单机8个NPU",
+                    node_a=n0,
+                    node_b=n0,
+                    pairs=[(0, 1), (2, 3), (4, 5), (6, 7)],
+                    remark="同一个NPU节点内选8个NPU，0<->1,2<->3,4<->5,6<->7互打",
+                ),
+            ]
+        )
+
+        if len(group.cab_a_nodes) >= 2:
+            na, nb = group.cab_a_nodes[0], group.cab_a_nodes[1]
+            cases.extend(
+                [
+                    BusCase(
+                        case_id=f"{group.group_id}_bus_d2d_2n_2npu",
+                        group_id=group.group_id,
+                        category="灵衢总线带宽",
+                        op="D2D",
+                        scene="双机2个NPU",
+                        node_a=na,
+                        node_b=nb,
+                        pairs=[(0, 0)],
+                        remark="同柜选2个节点，每节点选1个NPU，节点0 NPU0-->节点1 NPU0互打",
+                    ),
+                    BusCase(
+                        case_id=f"{group.group_id}_bus_d2d_2n_4npu",
+                        group_id=group.group_id,
+                        category="灵衢总线带宽",
+                        op="D2D",
+                        scene="双机4个NPU",
+                        node_a=na,
+                        node_b=nb,
+                        pairs=[(i, i) for i in range(4)],
+                        remark="同柜选2个节点，每节点选4个NPU，NPU0~3对偶互打",
+                    ),
+                    BusCase(
+                        case_id=f"{group.group_id}_bus_d2d_2n_8npu",
+                        group_id=group.group_id,
+                        category="灵衢总线带宽",
+                        op="D2D",
+                        scene="双机8个NPU",
+                        node_a=na,
+                        node_b=nb,
+                        pairs=[(i, i) for i in range(8)],
+                        remark="同柜选2个节点，每节点选8个NPU，NPU0~7对偶互打",
+                    ),
+                ]
+            )
+        return cases
+  parsers.py: |
+    #!/usr/bin/env python3
+    """Output parsers for hccl_test, hixl_comm_bench, and ascend-dmi."""
+    import json
+    import re
+    from typing import Any, Dict, List, Optional
+
+    _HCCL_ROW_RE = re.compile(
+        r"^\s*(\d+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([a-zA-Z0-9_\-]+)\s*$"
+    )
+
+    _HIXL_SUMMARY_RE = re.compile(
+        r"\[RESULT\]\s+throughput summary[^:]*:\s*(.+)$", re.MULTILINE
+    )
+    _HIXL_PAIR_RE = re.compile(r"([0-9]+)\s*([KMGT])(?:i?B)?\s*=\s*([0-9.]+)\s*GB/s", re.IGNORECASE)
+
+    _HIXL_UNIT_MAP = {
+        "16384": "16K",
+        "131072": "128K",
+        "524288": "512K",
+        "1048576": "1M",
+        "4194304": "4M",
+        "16777216": "16M",
+        "67108864": "64M",
+        "1073741824": "1G",
+    }
+
+
+    def parse_size_bytes(size_str: str) -> int:
+        s = str(size_str).strip().upper()
+        mult = 1
+        if s.endswith("K") or s.endswith("KB"):
+            mult = 1024
+            s = re.sub(r"KB?$", "", s)
+        elif s.endswith("M") or s.endswith("MB"):
+            mult = 1024 ** 2
+            s = re.sub(r"MB?$", "", s)
+        elif s.endswith("G") or s.endswith("GB"):
+            mult = 1024 ** 3
+            s = re.sub(r"GB?$", "", s)
+        elif s.endswith("T") or s.endswith("TB"):
+            mult = 1024 ** 4
+            s = re.sub(r"TB?$", "", s)
+        elif s.endswith("B"):
+            s = s[:-1]
+        return int(float(s) * mult)
+
+
+    def format_size_label(num_bytes: int) -> str:
+        key = str(num_bytes)
+        if key in _HIXL_UNIT_MAP:
+            return _HIXL_UNIT_MAP[key]
+        for unit, div in (("T", 1024 ** 4), ("G", 1024 ** 3), ("M", 1024 ** 2), ("K", 1024)):
+            if num_bytes >= div and num_bytes % div == 0:
+                return f"{num_bytes // div}{unit}"
+        return f"{num_bytes}B"
+
+
+    def parse_hccl_output(stdout: str, target_size_str: str = "8G") -> Dict[str, Any]:
+        """Parse hccl_test stdout table and pick row closest to target_size_str (or last row)."""
+        rows: List[Dict[str, Any]] = []
+        for line in stdout.splitlines():
+            m = _HCCL_ROW_RE.match(line)
+            if m:
+                rows.append(
+                    {
+                        "bytes": int(m.group(1)),
+                        "avg_time_us": float(m.group(2)),
+                        "alg_bandwidth_gbps": float(m.group(3)),
+                        "check_result": m.group(4),
+                    }
+                )
+        if not rows:
+            return {
+                "ok": False,
+                "bytes": None,
+                "avg_time_us": None,
+                "alg_bandwidth_gbps": None,
+                "check_result": "NO_DATA",
+                "all_rows": [],
+            }
+
+        target_bytes = parse_size_bytes(target_size_str)
+        # Pick exact match if present, else closest row to target_bytes
+        chosen = min(rows, key=lambda r: abs(r["bytes"] - target_bytes))
+        return {
+            "ok": True,
+            "bytes": chosen["bytes"],
+            "avg_time_us": chosen["avg_time_us"],
+            "alg_bandwidth_gbps": chosen["alg_bandwidth_gbps"],
+            "check_result": chosen["check_result"],
+            "all_rows": rows,
+        }
+
+
+    def parse_hixl_output(stdout: str, csv_text: str = "") -> Dict[str, float]:
+        """
+        Parse hixl_comm_bench output into {block_size_label: bandwidth_gbps}.
+        Prefers stdout '[RESULT] throughput summary' and supplements/falls back to CSV.
+        """
+        results: Dict[str, float] = {}
+
+        if csv_text.strip():
+            lines = [ln.strip() for ln in csv_text.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                headers = [h.strip() for h in lines[0].split(",")]
+                try:
+                    bs_idx = headers.index("block_size")
+                    bw_idx = headers.index("bandwidth_gbps")
+                except ValueError:
+                    bs_idx, bw_idx = -1, -1
+                if bs_idx >= 0 and bw_idx >= 0:
+                    buckets: Dict[str, List[float]] = {}
+                    for ln in lines[1:]:
+                        parts = [p.strip() for p in ln.split(",")]
+                        if len(parts) <= max(bs_idx, bw_idx):
+                            continue
+                        try:
+                            bs_val = int(float(parts[bs_idx]))
+                            bw_val = float(parts[bw_idx])
+                        except ValueError:
+                            continue
+                        label = format_size_label(bs_val).upper()
+                        buckets.setdefault(label, []).append(bw_val)
+                    for lbl, vals in buckets.items():
+                        results[lbl] = round(sum(vals) / len(vals), 3)
+
+        for m in _HIXL_SUMMARY_RE.finditer(stdout):
+            summary_str = m.group(1)
+            for pm in _HIXL_PAIR_RE.finditer(summary_str):
+                label = f"{pm.group(1)}{pm.group(2).upper()}"
+                results[label] = round(float(pm.group(3)), 3)
+
+        return results
+
+
+    def parse_ascend_dmi_bandwidth(stdout: str, default_direction: Optional[str] = None) -> Dict[str, Optional[float]]:
+        """Extract H2D and D2H bandwidth (GB/s) for device 0 from ascend-dmi JSON/text output."""
+        out: Dict[str, Optional[float]] = {"H2D": None, "D2H": None}
+        start = stdout.find("{")
+        end = stdout.rfind("}")
+        if start < 0 or end <= start:
+            return out
+        try:
+            data = json.loads(stdout[start : end + 1])
+        except json.JSONDecodeError:
+            return out
+
+        numeric_bws: List[float] = []
+
+        def _to_float(v: Any) -> Optional[float]:
+            if isinstance(v, (int, float)):
+                return float(v)
+            if isinstance(v, str):
+                nm = re.search(r"([0-9]+(?:\.[0-9]+)?)", v)
+                if nm:
+                    return float(nm.group(1))
+            return None
+
+        def _walk(obj: Any) -> None:
+            if isinstance(obj, dict):
+                item_name = str(obj.get("item_name") or obj.get("name") or obj.get("direction") or obj.get("type") or "").upper()
+                for bk in ("bandwidth", "band_width", "max_bandwidth", "avg_bandwidth", "speed", "value", "result"):
+                    if bk in obj:
+                        fv = _to_float(obj[bk])
+                        if fv is not None:
+                            if "H2D" in item_name and out["H2D"] is None:
+                                out["H2D"] = round(fv, 3)
+                            elif "D2H" in item_name and out["D2H"] is None:
+                                out["D2H"] = round(fv, 3)
+                            elif bk in ("bandwidth", "band_width", "max_bandwidth", "avg_bandwidth"):
+                                numeric_bws.append(fv)
+                for k, v in obj.items():
+                    ku = str(k).upper()
+                    if "H2D" in ku or "D2H" in ku:
+                        fv = _to_float(v)
+                        target = "H2D" if "H2D" in ku else "D2H"
+                        if fv is not None and out[target] is None:
+                            out[target] = round(fv, 3)
+                    else:
+                        _walk(v)
+            elif isinstance(obj, list):
+                for el in obj:
+                    _walk(el)
+
+        _walk(data)
+        if default_direction in ("H2D", "D2H") and out[default_direction] is None and numeric_bws:
+            out[default_direction] = round(max(numeric_bws), 3)
+        return out
+
+
+    _CPU_SPEC_RE = re.compile(r"^[0-9][0-9,\-]*$")
+    _NPU_TOPO_ROW_RE = re.compile(r"^NPU(\d+)\s+", re.IGNORECASE)
+    _NUMA_HW_RE = re.compile(r"^node\s+(\d+)\s+cpus:\s*(.*)$", re.IGNORECASE)
+    _SYS_NODE_RE = re.compile(r"^node(\d+)\s*:\s*(.*)$", re.IGNORECASE)
+
+
+    def expand_cpu_list(spec: str) -> set:
+        """Expand CPU list strings like '144-191', '0-23,48-71', or '0 1 2' into a set of ints."""
+        cpus = set()
+        s = str(spec or "").strip()
+        if not s or s.upper() == "NA":
+            return cpus
+        for tok in re.split(r"[\s,]+", s):
+            if not tok:
+                continue
+            if "-" in tok:
+                parts = tok.split("-", 1)
+                try:
+                    lo, hi = int(parts[0]), int(parts[1])
+                except ValueError:
+                    continue
+                if lo <= hi:
+                    cpus.update(range(lo, hi + 1))
+            else:
+                try:
+                    cpus.add(int(tok))
+                except ValueError:
+                    continue
+        return cpus
+
+
+    def parse_npu_topo_affinity(topo_text: str, numa_text: str = "") -> Dict[str, Dict[str, str]]:
+        """
+        Parse `npu-smi info -t topo` and optional `numactl --hardware` (or sysfs `nodeN:cpulist`)
+        into {dev_id_str: {"cpu_affinity": "144-191", "numa_nodes": "3"}}.
+        """
+        numa_map: Dict[int, set] = {}
+        for raw_line in (numa_text or "").splitlines():
+            line = raw_line.strip()
+            m = _NUMA_HW_RE.match(line) or _SYS_NODE_RE.match(line)
+            if not m:
+                continue
+            nid = int(m.group(1))
+            ncpus = expand_cpu_list(m.group(2))
+            if ncpus:
+                numa_map[nid] = ncpus
+
+        result: Dict[str, Dict[str, str]] = {}
+        for raw_line in (topo_text or "").splitlines():
+            line = raw_line.strip()
+            m = _NPU_TOPO_ROW_RE.match(line)
+            if not m:
+                continue
+            dev_id = str(int(m.group(1)))
+            tokens = line.split()
+            if len(tokens) < 2:
+                continue
+            cpu_aff = tokens[-1].strip()
+            if not _CPU_SPEC_RE.match(cpu_aff):
+                continue
+            aff_cpus = expand_cpu_list(cpu_aff)
+            if not aff_cpus:
+                continue
+            matched_numa = [str(nid) for nid in sorted(numa_map.keys()) if aff_cpus & numa_map[nid]]
+            result[dev_id] = {
+                "cpu_affinity": cpu_aff,
+                "numa_nodes": ",".join(matched_numa),
+            }
+        return result
+
+
+    def parse_nodes_text(text: str) -> List[str]:
+        """Parse a 1-column node IP/name list (supports '#' comments, commas, whitespace)."""
+        seen = set()
+        out: List[str] = []
+        for raw_line in (text or "").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            for tok in re.split(r"[\s,;]+", line):
+                t = tok.strip()
+                if t and t not in seen:
+                    seen.add(t)
+                    out.append(t)
+        return out
+
+
+    def load_nodes_file(path: str) -> List[str]:
+        """Load and deduplicate node IPs/names from a text file."""
+        with open(path, "r", encoding="utf-8") as f:
+            return parse_nodes_text(f.read())
+  report_generator.py: |
+    #!/usr/bin/env python3
+    """Generate Excel (.xlsx matching 昇腾950DT 灵衢带宽测试 v3-1.xlsx), CSV, Markdown, and JSON reports."""
+    import csv
+    import json
+    import os
+    import re
+    from collections import defaultdict
+    from typing import Any, Dict, List, Optional, Tuple
+
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    from parsers import format_size_label
+
+    HCCL_OPS = ["alltoall", "all_gather", "all_reduce", "broadcast", "reduce_scatter", "alltoallv", "sendrecv"]
+    HIXL_DIRECTIONS = ["D2rD", "rD2D", "D2rH", "rH2D", "H2rH", "rH2H", "H2rD", "rD2H"]
+    HIXL_BLOCK_SIZES = ["16K", "128K", "512K", "1M", "4M", "16M", "64M", "1G"]
+
+    _HDR_FILL = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+    _SUB_FILL = PatternFill(start_color="EDF2F8", end_color="EDF2F8", fill_type="solid")
+    _SUB2_FILL = PatternFill(start_color="F7F9FC", end_color="F7F9FC", fill_type="solid")
+    _TOT_FILL = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+    _OK_FILL = PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid")
+    _ERR_FILL = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+    _THIN = Side(border_style="thin", color="808080")
+    _BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+    _BOLD = Font(bold=True)
+    _CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    _LEFT = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+    _SUBCLASS_BY_SUBSET = {
+        "1node": "单机双卡",
+        "2node_intra": "同柜跨节点",
+        "2node_inter": "跨柜跨节点",
+    }
+    _SUBSET_ORDER = {"1node": 0, "2node_intra": 1, "2node_inter": 2}
+    _SYNC_ORDER = {"同步": 0, "异步(1)": 1, "异步(2)": 2, "异步(4)": 3}
+    _SCOPE_ORDER = {"single": 0, "intra": 1, "inter": 2, "extra": 3, "cluster": 4}
+
+
+    def _style_cell(cell, font=None, fill=None, alignment=_CENTER):
+        cell.border = _BORDER
+        cell.alignment = alignment
+        if font:
+            cell.font = font
+        if fill:
+            cell.fill = fill
+
+
+    def _node_nums_key(text: str) -> Tuple[int, ...]:
+        node_nums = [int(x) for x in re.findall(r"节点(\d+)", text or "")]
+        if node_nums:
+            return tuple(node_nums)
+        nums = [int(x) for x in re.findall(r"\d+", text or "")]
+        return tuple(nums) if nums else (999999,)
+
+
+    def _build_node_mapping_rows(meta: Dict[str, Any]) -> List[Tuple[str, str, str, str, str, str, str, str]]:
+        """Build (group_id, hypercluster, l2_group, l1_cab, logic_label, cab_node_label, node_ip, hostname) rows."""
+        workers = meta.get("workers") or {}
+        topo_map = meta.get("node_topology") or {}
+        rows: List[Tuple[str, str, str, str, str, str, str, str]] = []
+        for g_idx, g in enumerate(meta.get("groups") or []):
+            gid = g.get("group_id", f"group-{g_idx:02d}")
+            g_hc = g.get("hypercluster") or ""
+            g_l2 = g.get("hyperinstance_group") or ""
+            cab_a = g.get("cab_a", "")
+            cab_b = g.get("cab_b", "")
+            all_nodes = list(g.get("nodes") or [])
+            cab_a_nodes = list(g.get("cab_a_nodes") or [])
+            cab_b_nodes = list(g.get("cab_b_nodes") or [])
+            if not cab_a_nodes and not cab_b_nodes and all_nodes:
+                if cab_b:
+                    mid = (len(all_nodes) + 1) // 2
+                    cab_a_nodes = all_nodes[:mid]
+                    cab_b_nodes = all_nodes[mid:]
+                else:
+                    cab_a_nodes = list(all_nodes)
+            logic_idx = 0
+            for cab_offset, cab_name, c_nodes in ((0, cab_a, cab_a_nodes), (1, cab_b, cab_b_nodes)):
+                for c_i, node_key in enumerate(c_nodes):
+                    w = workers.get(node_key) or {}
+                    tm = topo_map.get(node_key) or {}
+                    hc_val = tm.get("hypercluster") or g_hc or "-"
+                    l2_val = tm.get("hyperinstance_group") or g_l2 or "-"
+                    ip_val = tm.get("ip") or w.get("ip") or node_key
+                    rows.append((
+                        gid,
+                        hc_val,
+                        l2_val,
+                        cab_name or "-",
+                        f"节点{logic_idx}",
+                        f"柜{g_idx * 2 + cab_offset}-节点{c_i}",
+                        ip_val,
+                        str(w.get("hostname", "")),
+                    ))
+                    logic_idx += 1
+        return rows
+
+
+    def _merge_vertical_same(ws, col: int, start_row: int, end_row: int, keys: List[Any]) -> None:
+        if end_row < start_row or not keys:
+            return
+        run_start = 0
+        for i in range(1, len(keys) + 1):
+            if i == len(keys) or keys[i] != keys[run_start]:
+                r1 = start_row + run_start
+                r2 = start_row + i - 1
+                if r2 > r1:
+                    ws.merge_cells(start_row=r1, start_column=col, end_row=r2, end_column=col)
+                run_start = i
+
+
+    def _fmt_bw(val: Any) -> Any:
+        if val is None:
+            return ""
+        fv = float(val)
+        return round(fv, 4 if abs(fv) < 1.0 else 2)
+
+
+    def _fmt_lat(val: Any) -> Any:
+        if val is None:
+            return ""
+        return round(float(val), 2)
+
+
+    def _build_hccl_combo_cmd(cell_map: Dict[tuple, Dict[str, Any]], ops: List[str]) -> str:
+        parts: List[str] = []
+        for mode_key, mode_lbl in (("high_bw", "高带宽"), ("low_lat", "低时延")):
+            mode_recs = [(op, cell_map[(mode_key, op)]) for op in ops if (mode_key, op) in cell_map and cell_map[(mode_key, op)].get("command")]
+            if not mode_recs:
+                continue
+            if len(mode_recs) == 1:
+                parts.append(f"[{mode_lbl}] {mode_recs[0][1]['command']}")
+            else:
+                op0, rec0 = mode_recs[0]
+                bin0 = op0 if op0.endswith("_test") else f"{op0}_test"
+                cmd_tmpl = str(rec0["command"]).replace(f"/bin/{bin0} ", "/bin/{op}_test ")
+                parts.append(f"[{mode_lbl}] {cmd_tmpl}")
+        return "\n".join(parts)
+
+
+    def generate_reports(
+        output_dir: str,
+        meta: Dict[str, Any],
+        hccl_results: List[Dict[str, Any]],
+        cluster_hccl_results: List[Dict[str, Any]],
+        hixl_results: List[Dict[str, Any]],
+        bus_results: List[Dict[str, Any]],
+        hccl_ops: List[str] = None,
+        hixl_block_sizes: List[str] = None,
+        hixl_directions: List[str] = None,
+        timing_records: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, str]:
+        os.makedirs(output_dir, exist_ok=True)
+        ops = hccl_ops or HCCL_OPS
+        bs_list = [b.upper() for b in (hixl_block_sizes or HIXL_BLOCK_SIZES)]
+        dirs = hixl_directions or HIXL_DIRECTIONS
+
+        wb = openpyxl.Workbook()
+
+        # ---------- Sheet 1: HCCL (v3-1: 3-row header, dual BW+Latency cols per op, plus 执行命令 col) ----------
+        ws_hccl = wb.active
+        ws_hccl.title = "HCCL"
+        combined_hccl = list(hccl_results) + list(cluster_hccl_results)
+        group_ids_non_cluster = {r.get("group_id", "") for r in hccl_results if not str(r.get("group_id", "")).startswith("cluster")}
+        multi_group = len(group_ids_non_cluster) > 1
+
+        size_lbl = meta.get("hccl_size_label", "1K~8GiB")
+        hb_sz = meta.get("hccl_high_bw_record_size", "8G")
+        ll_sz = meta.get("hccl_low_lat_record_size", "1K")
+        base_col = 4 if multi_group else 3
+
+        if multi_group:
+            for ci, lbl in ((1, "分组"), (2, "用例集"), (3, "节点组合")):
+                ws_hccl.cell(row=1, column=ci, value=lbl)
+                ws_hccl.merge_cells(start_row=1, start_column=ci, end_row=3, end_column=ci)
+        else:
+            for ci, lbl in ((1, "用例集"), (2, "节点组合")):
+                ws_hccl.cell(row=1, column=ci, value=lbl)
+                ws_hccl.merge_cells(start_row=1, start_column=ci, end_row=3, end_column=ci)
+
+        span = len(ops) * 2
+        ll_start = base_col + span
+        cmd_col = ll_start + span
+
+        ws_hccl.cell(row=1, column=base_col, value=f"高带宽模式\n（{size_lbl}数据量，取{hb_sz}）")
+        ws_hccl.merge_cells(start_row=1, start_column=base_col, end_row=1, end_column=base_col + span - 1)
+        ws_hccl.cell(row=1, column=ll_start, value=f"低延时模式\n（{size_lbl}数据量，取{ll_sz}）")
+        ws_hccl.merge_cells(start_row=1, start_column=ll_start, end_row=1, end_column=ll_start + span - 1)
+
+        for idx, op in enumerate(ops):
+            for m_start in (base_col, ll_start):
+                c_bw = m_start + idx * 2
+                c_lat = c_bw + 1
+                ws_hccl.cell(row=2, column=c_bw, value=op)
+                ws_hccl.merge_cells(start_row=2, start_column=c_bw, end_row=2, end_column=c_lat)
+                ws_hccl.cell(row=3, column=c_bw, value="带宽(GB/s)")
+                ws_hccl.cell(row=3, column=c_lat, value="时延(us)")
+
+        ws_hccl.cell(row=1, column=cmd_col, value="执行命令")
+        ws_hccl.merge_cells(start_row=1, start_column=cmd_col, end_row=3, end_column=cmd_col)
+
+        for r_i in (1, 2, 3):
+            fill = _HDR_FILL if r_i == 1 else (_SUB_FILL if r_i == 2 else _SUB2_FILL)
+            for c_i in range(1, cmd_col + 1):
+                _style_cell(ws_hccl.cell(row=r_i, column=c_i), font=_BOLD, fill=fill)
+        ws_hccl.row_dimensions[1].height = 34
+        ws_hccl.row_dimensions[2].height = 20
+        ws_hccl.row_dimensions[3].height = 20
+
+        hccl_rows: Dict[tuple, Dict[tuple, Dict[str, Any]]] = {}
+        for r in combined_hccl:
+            rk = (r.get("group_id", ""), int(r.get("scale", 1)), r.get("scope", ""), r.get("display_nodes", ""))
+            hccl_rows.setdefault(rk, {})[(r["mode"], r["op"])] = r
+
+        def _hccl_sort_key(rk):
+            gid, scale, scope, dnodes = rk
+            is_cluster = 1 if str(gid).startswith("cluster") else 0
+            return (is_cluster, gid, scale, _SCOPE_ORDER.get(scope, 9), _node_nums_key(dnodes))
+
+        sorted_hccl_keys = sorted(hccl_rows.keys(), key=_hccl_sort_key)
+        cur_row = 4
+        case_set_merge_keys: List[Tuple[str, int]] = []
+        group_merge_keys: List[str] = []
+
+        for rk in sorted_hccl_keys:
+            gid, scale, scope, dnodes = rk
+            case_set_name = f"每次选{scale}个节点"
+            case_set_merge_keys.append((gid, scale))
+            group_merge_keys.append(gid)
+            if multi_group:
+                ws_hccl.cell(row=cur_row, column=1, value=gid)
+                ws_hccl.cell(row=cur_row, column=2, value=case_set_name)
+                ws_hccl.cell(row=cur_row, column=3, value=dnodes)
+                for ci in range(1, 4):
+                    _style_cell(ws_hccl.cell(row=cur_row, column=ci), alignment=_LEFT if ci == 3 else _CENTER)
+            else:
+                ws_hccl.cell(row=cur_row, column=1, value=case_set_name)
+                ws_hccl.cell(row=cur_row, column=2, value=dnodes)
+                _style_cell(ws_hccl.cell(row=cur_row, column=1))
+                _style_cell(ws_hccl.cell(row=cur_row, column=2), alignment=_LEFT)
+
+            cell_map = hccl_rows[rk]
+            for m_name, m_start in (("high_bw", base_col), ("low_lat", ll_start)):
+                for o_idx, op in enumerate(ops):
+                    rec = cell_map.get((m_name, op))
+                    c_bw = ws_hccl.cell(row=cur_row, column=m_start + o_idx * 2)
+                    c_lat = ws_hccl.cell(row=cur_row, column=m_start + o_idx * 2 + 1)
+                    if not rec:
+                        c_bw.value = ""
+                        c_lat.value = ""
+                        _style_cell(c_bw)
+                        _style_cell(c_lat)
+                    elif rec.get("status") == "PASS" and rec.get("alg_bandwidth_gbps") is not None:
+                        c_bw.value = _fmt_bw(rec.get("alg_bandwidth_gbps"))
+                        c_lat.value = _fmt_lat(rec.get("avg_time_us"))
+                        _style_cell(c_bw, fill=_OK_FILL)
+                        _style_cell(c_lat, fill=_OK_FILL)
+                    else:
+                        st = rec.get("status", "FAIL")
+                        c_bw.value = st
+                        c_lat.value = st
+                        _style_cell(c_bw, fill=_ERR_FILL)
+                        _style_cell(c_lat, fill=_ERR_FILL)
+
+            cmd_cell = ws_hccl.cell(row=cur_row, column=cmd_col, value=_build_hccl_combo_cmd(cell_map, ops))
+            _style_cell(cmd_cell, alignment=_LEFT)
+            cur_row += 1
+
+        if sorted_hccl_keys:
+            if multi_group:
+                _merge_vertical_same(ws_hccl, 1, 4, cur_row - 1, group_merge_keys)
+                _merge_vertical_same(ws_hccl, 2, 4, cur_row - 1, case_set_merge_keys)
+                ws_hccl.column_dimensions["A"].width = 14
+                ws_hccl.column_dimensions["B"].width = 18
+                ws_hccl.column_dimensions["C"].width = 48
+            else:
+                _merge_vertical_same(ws_hccl, 1, 4, cur_row - 1, case_set_merge_keys)
+                ws_hccl.column_dimensions["A"].width = 18
+                ws_hccl.column_dimensions["B"].width = 48
+        else:
+            ws_hccl.column_dimensions["A"].width = 18
+            ws_hccl.column_dimensions["B"].width = 48
+        for c_i in range(base_col, cmd_col):
+            ws_hccl.column_dimensions[get_column_letter(c_i)].width = 11.5
+        ws_hccl.column_dimensions[get_column_letter(cmd_col)].width = 64
+
+        # ---------- Sheet 2: HIXL (v3-1: A-L meta + M-T 16K..1G + U 状态 + V 执行命令) ----------
+        ws_hixl = wb.create_sheet(title="HIXL")
+        hixl_headers = [
+            "子类",
+            "direction方向",
+            "transport传输路径",
+            "Initiator 本地",
+            "Target 远端",
+            "操作",
+            "同步/异步（1,2,4）",
+            "含义",
+            "client",
+            "server",
+            "block_sizes块列表",
+            "transfer_size（每个 block-size 档位的总传输量）",
+        ] + bs_list + ["状态", "执行命令"]
+
+        for c_i, h in enumerate(hixl_headers, start=1):
+            _style_cell(ws_hixl.cell(row=1, column=c_i, value=h), font=_BOLD, fill=_HDR_FILL)
+        ws_hixl.row_dimensions[1].height = 36
+
+        def _hixl_sort_key(hr: Dict[str, Any]):
+            subset = hr.get("subset", "")
+            slabel = hr.get("sync_label", "同步")
+            return (
+                _SUBSET_ORDER.get(subset, 9),
+                hr.get("group_id", ""),
+                int(hr.get("pair_idx", 0)),
+                int(hr.get("pattern_idx", 0)),
+                _SYNC_ORDER.get(slabel, 9),
+                hr.get("direction", ""),
+                hr.get("client_label", hr.get("display_name", "")),
+            )
+
+        sorted_hixl = sorted(hixl_results, key=_hixl_sort_key)
+        cur_row = 2
+        subclass_merge_keys: List[str] = []
+        for hr in sorted_hixl:
+            subclass = hr.get("subclass") or _SUBCLASS_BY_SUBSET.get(hr.get("subset", ""), hr.get("subset", ""))
+            subclass_merge_keys.append(subclass)
+            bws = hr.get("bandwidths", {})
+            status = hr.get("status", "FAIL")
+            meta_vals = [
+                subclass,
+                hr.get("direction", ""),
+                hr.get("transport", "ub"),
+                hr.get("initiator_mem", ""),
+                hr.get("target_mem", ""),
+                hr.get("op", ""),
+                hr.get("sync_label", "同步"),
+                hr.get("meaning", ""),
+                hr.get("client_label", hr.get("display_name", "")),
+                hr.get("server_label", ""),
+                hr.get("block_sizes_desc", ",".join(bs_list)),
+                hr.get("transfer_size_desc", "1GiB"),
+            ]
+            for ci, v in enumerate(meta_vals, start=1):
+                _style_cell(ws_hixl.cell(row=cur_row, column=ci, value=v), alignment=_LEFT if ci in (8, 9, 10, 11) else _CENTER)
+
+            c_ptr = len(meta_vals) + 1
+            for bs in bs_list:
+                val = bws.get(bs)
+                cell = ws_hixl.cell(row=cur_row, column=c_ptr)
+                if status == "PASS" and val is not None:
+                    cell.value = val
+                    _style_cell(cell, fill=_OK_FILL)
+                elif val is not None:
+                    cell.value = val
+                    _style_cell(cell, fill=_ERR_FILL)
+                else:
+                    cell.value = ""
+                    _style_cell(cell, fill=_ERR_FILL if status != "PASS" else None)
+                c_ptr += 1
+
+            st_cell = ws_hixl.cell(row=cur_row, column=c_ptr, value=status)
+            _style_cell(st_cell, fill=_OK_FILL if status == "PASS" else _ERR_FILL)
+            cmd_cell = ws_hixl.cell(row=cur_row, column=c_ptr + 1, value=hr.get("command", ""))
+            _style_cell(cmd_cell, alignment=_LEFT)
+            cur_row += 1
+
+        if sorted_hixl:
+            _merge_vertical_same(ws_hixl, 1, 2, cur_row - 1, subclass_merge_keys)
+
+        hixl_widths = [14, 14, 15, 13, 12, 8, 16, 24, 34, 34, 26, 24] + [10] * len(bs_list) + [10, 68]
+        for ci, w in enumerate(hixl_widths, start=1):
+            ws_hixl.column_dimensions[get_column_letter(ci)].width = w
+
+        # ---------- Sheet 3: 耗时 ----------
+        ws_time = wb.create_sheet(title="耗时")
+        time_headers = ["测试类型", "测试用例", "实测耗时(分钟)", "用例统计(PASS/TOTAL)"]
+        for ci, h in enumerate(time_headers, start=1):
+            _style_cell(ws_time.cell(row=1, column=ci, value=h), font=_BOLD, fill=_HDR_FILL)
+
+        eff_timings: List[Dict[str, Any]] = list(timing_records) if timing_records else []
+        if not eff_timings:
+            derived_stats: Dict[Tuple[str, str], List[int]] = defaultdict(lambda: [0, 0])
+            for r in combined_hccl:
+                k = ("HCCL", f"每次选{int(r.get('scale', 0))}个节点")
+                derived_stats[k][1] += 1
+                if r.get("status") == "PASS":
+                    derived_stats[k][0] += 1
+            for hr in hixl_results:
+                sc = hr.get("subclass") or _SUBCLASS_BY_SUBSET.get(hr.get("subset", ""), hr.get("subset", ""))
+                k = ("HIXL", sc)
+                derived_stats[k][1] += 1
+                if hr.get("status") == "PASS":
+                    derived_stats[k][0] += 1
+            for br in bus_results:
+                k = ("Bus", "灵衢总线带宽")
+                derived_stats[k][1] += 1
+                if br.get("status") == "PASS":
+                    derived_stats[k][0] += 1
+            for (tt, cn), (pc, tc) in derived_stats.items():
+                eff_timings.append(
+                    {"test_type": tt, "case_name": cn, "elapsed_minutes": 0.0, "passed": pc, "total": tc}
+                )
+
+        t_row = 2
+        total_pass = 0
+        total_cnt = 0
+        for tr in eff_timings:
+            pc = int(tr.get("passed", 0))
+            tc = int(tr.get("total", 0))
+            total_pass += pc
+            total_cnt += tc
+            ws_time.cell(row=t_row, column=1, value=tr.get("test_type", ""))
+            ws_time.cell(row=t_row, column=2, value=tr.get("case_name", ""))
+            ws_time.cell(row=t_row, column=3, value=round(float(tr.get("elapsed_minutes", 0.0)), 2))
+            ws_time.cell(row=t_row, column=4, value=f"{pc}/{tc}")
+            for ci in range(1, 5):
+                _style_cell(ws_time.cell(row=t_row, column=ci), alignment=_LEFT if ci == 2 else _CENTER)
+            t_row += 1
+
+        last_data_row = t_row - 1
+        ws_time.cell(row=t_row, column=1, value="总计")
+        ws_time.cell(row=t_row, column=2, value="")
+        ws_time.cell(row=t_row, column=3, value=f"=SUM(C2:C{last_data_row})" if last_data_row >= 2 else 0)
+        ws_time.cell(row=t_row, column=4, value=f"{total_pass}/{total_cnt}")
+        for ci in range(1, 5):
+            _style_cell(ws_time.cell(row=t_row, column=ci), font=_BOLD, fill=_TOT_FILL)
+        for ci, w in zip(range(1, 5), (14, 28, 18, 22)):
+            ws_time.column_dimensions[get_column_letter(ci)].width = w
+
+        # ---------- Sheet 4: Meta_Summary ----------
+        ws_meta = wb.create_sheet(title="Meta_Summary")
+        _style_cell(ws_meta.cell(row=1, column=1, value="Item"), font=_BOLD, fill=_HDR_FILL)
+        _style_cell(ws_meta.cell(row=1, column=2, value="Value"), font=_BOLD, fill=_HDR_FILL)
+        all_recs = hccl_results + cluster_hccl_results + hixl_results + bus_results
+        pass_cnt = sum(1 for r in all_recs if r.get("status") == "PASS")
+        fail_cnt = sum(1 for r in all_recs if r.get("status") == "FAIL")
+        skip_cnt = sum(1 for r in all_recs if r.get("status") == "SKIP")
+        meta_rows = [
+            ("run_id", meta.get("run_id", "")),
+            ("start_time", meta.get("start_time", "")),
+            ("end_time", meta.get("end_time", "")),
+            ("duration_seconds", meta.get("duration_seconds", "")),
+            ("total_cabinets", meta.get("total_cabinets", "")),
+            ("total_nodes", meta.get("total_nodes", "")),
+            ("groups", json.dumps(meta.get("groups", []), ensure_ascii=False)),
+            ("total_cases", len(all_recs)),
+            ("passed", pass_cnt),
+            ("failed", fail_cnt),
+            ("skipped", skip_cnt),
+            ("config_snapshot", json.dumps(meta.get("config", {}), ensure_ascii=False)),
+        ]
+        for r_i, (k, v) in enumerate(meta_rows, start=2):
+            _style_cell(ws_meta.cell(row=r_i, column=1, value=k), font=_BOLD, alignment=_LEFT)
+            _style_cell(ws_meta.cell(row=r_i, column=2, value=str(v)), alignment=_LEFT)
+
+        node_map_rows = _build_node_mapping_rows(meta)
+        if node_map_rows:
+            nm_start = len(meta_rows) + 3
+            ws_meta.cell(row=nm_start, column=1, value="节点清单 (Node Mapping)")
+            ws_meta.merge_cells(start_row=nm_start, start_column=1, end_row=nm_start, end_column=8)
+            for ci in range(1, 9):
+                _style_cell(ws_meta.cell(row=nm_start, column=ci), font=_BOLD, fill=_HDR_FILL)
+            hdr_row = nm_start + 1
+            nm_headers = ("分组", "参数面(hypercluster)", "超平面L2(hyperinstance-group)", "机柜L1(hypernode)", "逻辑编号", "机柜节点标识", "节点IP", "主机名")
+            for ci, h in enumerate(nm_headers, start=1):
+                _style_cell(ws_meta.cell(row=hdr_row, column=ci, value=h), font=_BOLD, fill=_SUB_FILL)
+            for offset, nrow in enumerate(node_map_rows, start=1):
+                rr = hdr_row + offset
+                for ci, val in enumerate(nrow, start=1):
+                    _style_cell(ws_meta.cell(row=rr, column=ci, value=val), alignment=_CENTER)
+            ws_meta.column_dimensions["C"].width = 40
+            ws_meta.column_dimensions["D"].width = 40
+            ws_meta.column_dimensions["E"].width = 12
+            ws_meta.column_dimensions["F"].width = 16
+            ws_meta.column_dimensions["G"].width = 18
+            ws_meta.column_dimensions["H"].width = 30
+
+        ws_meta.column_dimensions["A"].width = 24
+        ws_meta.column_dimensions["B"].width = 100
+
+        # ---------- Sheet 5: Bus ----------
+        if bus_results:
+            ws_bus = wb.create_sheet(title="Bus")
+            b_headers = ["分组", "分类", "算子", "场景", "节点IP", "实测带宽(GB/s)", "状态", "备注说明", "执行命令"]
+            for c_i, h in enumerate(b_headers, start=1):
+                _style_cell(ws_bus.cell(row=1, column=c_i, value=h), font=_BOLD, fill=_HDR_FILL)
+            for r_i, br in enumerate(bus_results, start=2):
+                bw = br.get("bandwidth_gbps")
+                st = br.get("status", "SKIP")
+                vals = [
+                    br.get("group_id", ""),
+                    br.get("category", "灵衢总线带宽"),
+                    br.get("op", ""),
+                    br.get("scene", ""),
+                    br.get("node_ips", ""),
+                    bw,
+                    st,
+                    br.get("remark", ""),
+                    br.get("command", ""),
+                ]
+                for c_i, v in enumerate(vals, start=1):
+                    fill = (_OK_FILL if st == "PASS" else _ERR_FILL) if c_i == 7 else None
+                    _style_cell(ws_bus.cell(row=r_i, column=c_i, value=v), fill=fill, alignment=_LEFT if c_i in (8, 9) else _CENTER)
+            for ci, w in zip(range(1, 10), (12, 16, 10, 16, 28, 16, 10, 42, 68)):
+                ws_bus.column_dimensions[get_column_letter(ci)].width = w
+
+        xlsx_path = os.path.join(output_dir, f"ascend950dt_report_{meta.get('run_id', 'latest')}.xlsx")
+        wb.save(xlsx_path)
+
+        # ---------- Flat CSVs ----------
+        hccl_csv = os.path.join(output_dir, "hccl_results.csv")
+        with open(hccl_csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(
+                f,
+                fieldnames=[
+                    "group_id", "scale", "scope", "display_nodes", "node_ips", "mode", "op",
+                    "algo_desc", "record_size", "bytes", "avg_time_us", "alg_bandwidth_gbps",
+                    "check_result", "status", "note", "command",
+                ],
+                extrasaction="ignore",
+            )
+            w.writeheader()
+            for r in combined_hccl:
+                w.writerow(r)
+
+        hccl_full_csv = os.path.join(output_dir, "hccl_full_ladder.csv")
+        with open(hccl_full_csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow([
+                "group_id", "scale", "scope", "display_nodes", "node_ips", "mode", "op",
+                "algo_desc", "bytes", "size_label", "avg_time_us",
+                "alg_bandwidth_gbps", "check_result", "status",
+            ])
+            for r in combined_hccl:
+                for lr in (r.get("all_rows") or []):
+                    bval = int(lr.get("bytes", 0))
+                    w.writerow([
+                        r.get("group_id"), r.get("scale"), r.get("scope"), r.get("display_nodes"),
+                        r.get("node_ips", ""),
+                        r.get("mode"), r.get("op"), r.get("algo_desc"),
+                        bval, format_size_label(bval), lr.get("avg_time_us"),
+                        lr.get("alg_bandwidth_gbps"), lr.get("check_result"), r.get("status"),
+                    ])
+
+        hixl_csv = os.path.join(output_dir, "hixl_results.csv")
+        with open(hixl_csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow([
+                "group_id", "subclass", "direction", "transport", "initiator_mem", "target_mem",
+                "op", "sync_mode", "async_batch_num", "sync_label", "client", "server",
+                "client_ip", "server_ip", "transfer_size", "status",
+            ] + bs_list + ["command"])
+            for hr in sorted_hixl:
+                bws = hr.get("bandwidths", {})
+                subclass = hr.get("subclass") or _SUBCLASS_BY_SUBSET.get(hr.get("subset", ""), hr.get("subset", ""))
+                w.writerow([
+                    hr.get("group_id", ""), subclass, hr.get("direction", ""), hr.get("transport", "ub"),
+                    hr.get("initiator_mem", ""), hr.get("target_mem", ""), hr.get("op", ""),
+                    hr.get("sync_mode", "sync"), hr.get("async_batch_num", 1), hr.get("sync_label", "同步"),
+                    hr.get("client_label", hr.get("display_name", "")), hr.get("server_label", ""),
+                    hr.get("client_ip", ""), hr.get("server_ip", ""),
+                    hr.get("transfer_size_desc", "1GiB"), hr.get("status", ""),
+                ] + [bws.get(bs, "") for bs in bs_list] + [hr.get("command", "")])
+
+        bus_csv = os.path.join(output_dir, "bus_results.csv")
+        with open(bus_csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(
+                f,
+                fieldnames=["group_id", "category", "op", "scene", "node_ips", "bandwidth_gbps", "status", "remark", "command"],
+                extrasaction="ignore",
+            )
+            w.writeheader()
+            for br in bus_results:
+                w.writerow(br)
+
+        # ---------- Markdown Summary ----------
+        md_path = os.path.join(output_dir, "summary.md")
+        lines = [
+            f"# 昇腾 950DT 压测报告 (`{meta.get('run_id', '')}`)",
+            "",
+            f"- **开始时间**: {meta.get('start_time', '')}",
+            f"- **结束时间**: {meta.get('end_time', '')}",
+            f"- **总耗时(秒)**: {meta.get('duration_seconds', '')}",
+            f"- **规模**: {meta.get('total_cabinets', 0)} 柜 / {meta.get('total_nodes', 0)} 节点",
+            f"- **用例统计**: 总计 {len(all_recs)} | PASS {pass_cnt} | FAIL {fail_cnt} | SKIP {skip_cnt}",
+            "",
+            f"- **Excel 报告 (v3-1 格式)**: `{xlsx_path}`",
+            f"- **HCCL 摘要 CSV (高带宽取{hb_sz} / 低时延取{ll_sz})**: `{hccl_csv}`",
+            f"- **HCCL 全梯度 CSV ({size_lbl})**: `{hccl_full_csv}`",
+            f"- **HIXL 明细 CSV**: `{hixl_csv}`",
+        ]
+        if bus_results:
+            lines.append(f"- **Bus CSV**: `{bus_csv}`")
+        lines.append("")
+
+        if node_map_rows:
+            lines += [
+                "## 节点清单",
+                "",
+                "| 分组 | 参数面(hypercluster) | 超平面L2(hyperinstance-group) | 机柜L1(hypernode) | 逻辑编号 | 机柜节点标识 | 节点IP | 主机名 |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+            for gid, hc_v, l2_v, l1_v, l_lbl, c_lbl, ip, hname in node_map_rows:
+                lines.append(f"| {gid} | {hc_v} | {l2_v} | {l1_v} | {l_lbl} | {c_lbl} | {ip} | {hname} |")
+            lines.append("")
+
+        if eff_timings:
+            lines += ["## 耗时汇总", "", "| 测试类型 | 测试用例 | 实测耗时(分钟) | 用例统计(PASS/TOTAL) |", "|---|---|---:|---|"]
+            for tr in eff_timings:
+                lines.append(f"| {tr.get('test_type')} | {tr.get('case_name')} | {round(float(tr.get('elapsed_minutes', 0.0)), 2)} | {tr.get('passed', 0)}/{tr.get('total', 0)} |")
+            lines.append("")
+
+        if combined_hccl:
+            lines += [f"## HCCL 结果摘要（高带宽取 {hb_sz} / 低时延取 {ll_sz}）", "", "| 分组 | 规模 | 节点组合 | 模式 | 算子 | 记录档位 | 梯度数 | 带宽(GB/s) | 时延(us) | 状态 |", "|---|---:|---|---|---|---:|---:|---:|---:|---|"]
+            for r in combined_hccl:
+                lines.append(
+                    f"| {r.get('group_id')} | {r.get('scale')} | {r.get('display_nodes')} | {r.get('mode')} | {r.get('op')} | {r.get('record_size', '')} | {len(r.get('all_rows') or [])} | {r.get('alg_bandwidth_gbps', '')} | {r.get('avg_time_us', '')} | {r.get('status')} |"
+                )
+            lines.append("")
+
+        if hixl_results:
+            h_pass = sum(1 for hr in hixl_results if hr.get("status") == "PASS")
+            lines += [
+                "## HIXL 结果摘要",
+                "",
+                f"- 总计 **{len(hixl_results)}** 行，PASS **{h_pass}**，FAIL **{len(hixl_results) - h_pass}**（完整明细与执行命令见 Excel `HIXL` Sheet 与 `hixl_results.csv`）。",
+                "",
+            ]
+
+        if bus_results:
+            lines += ["## 灵衢总线带宽摘要", "", "| 算子 | 场景 | 带宽(GB/s) | 状态 |", "|---|---|---:|---|"]
+            for br in bus_results:
+                lines.append(f"| {br.get('op')} | {br.get('scene')} | {br.get('bandwidth_gbps', '')} | {br.get('status')} |")
+            lines.append("")
+
+        with open(md_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+
+        # ---------- JSON Index ----------
+        idx_path = os.path.join(output_dir, "results_index.json")
+        with open(idx_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "meta": meta,
+                    "timing_records": eff_timings,
+                    "hccl_results": hccl_results,
+                    "cluster_hccl_results": cluster_hccl_results,
+                    "hixl_results": hixl_results,
+                    "bus_results": bus_results,
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        return {
+            "xlsx": xlsx_path,
+            "hccl_csv": hccl_csv,
+            "hccl_full_csv": hccl_full_csv,
+            "hixl_csv": hixl_csv,
+            "bus_csv": bus_csv,
+            "md": md_path,
+            "json": idx_path,
+        }
+  worker_init.sh: |
+    #!/bin/bash
+    set -eo pipefail
+    trap 'echo "[worker-init][ERR] line=$LINENO cmd=$BASH_COMMAND rc=$?" >&2' ERR
+
+    BENCH_SSH_PORT="${BENCH_SSH_PORT:-38987}"
+    BENCH_BUILD_HCCL="${BENCH_BUILD_HCCL:-true}"
+    BENCH_BUILD_HIXL="${BENCH_BUILD_HIXL:-true}"
+    ROCE_SWITCH="${ROCE_SWITCH:-false}"
+    BENCH_WORK_DIR="${BENCH_WORK_DIR:-/tmp/bench-worker}"
+    INSTALL_DIR="${INSTALL_DIR:-/usr/local/Ascend/ascend-toolkit/latest}"
+    SCRIPTS_DIR="/etc/bench-scripts"
+    SSH_SECRET_DIR="/etc/bench-ssh"
+
+    mkdir -p "${BENCH_WORK_DIR}" /root/ascend-stress/logs
+
+    log() {
+      echo "[worker-init][$(date '+%Y-%m-%d %H:%M:%S')] $*"
+    }
+
+    log "Starting worker bootstrap on $(hostname), ssh_port=${BENCH_SSH_PORT}, build_hccl=${BENCH_BUILD_HCCL}, build_hixl=${BENCH_BUILD_HIXL}, roce_switch=${ROCE_SWITCH}"
+
+    # 1. Host libraries compatibility (URMA / UMMU / IB / libnuma)
+    if [ -d /host-lib64 ]; then
+      for pattern in "libnl-3.so*" "libnl-genl-3.so*" "libnl-route-3.so*" "liburma_common.so*" "liburma.so*" "libummu.so*" "libibverbs.so*" "librdmacm.so*" "libhrn5-rdmav34.so*" "libibv_extend.so*" "libnuma.so*"; do
+        for src in /host-lib64/${pattern}; do
+          [ -e "$src" ] || continue
+          base="$(basename "$src")"
+          if [ ! -e "/usr/lib64/${base}" ]; then
+            ln -sf "$src" "/usr/lib64/${base}" || true
+          fi
+        done
+      done
+      for d in urma libibverbs; do
+        if [ -d "/host-lib64/${d}" ] && [ ! -e "/usr/lib64/${d}" ]; then
+          ln -sf "/host-lib64/${d}" "/usr/lib64/${d}" || true
+        fi
+      done
+    fi
+
+    if [ -x /host-usr-bin/numactl ] && [ ! -x /usr/bin/numactl ]; then
+      ln -sf /host-usr-bin/numactl /usr/bin/numactl || true
+    fi
+    if [ -x /host-usr-bin/hccn_tool ] && [ ! -x /usr/bin/hccn_tool ]; then
+      ln -sf /host-usr-bin/hccn_tool /usr/bin/hccn_tool || true
+    fi
+
+    # 2. Configure SSH keys from mounted Secret
+    mkdir -p /root/.ssh /etc/ssh /run/sshd
+    cp -f "${SSH_SECRET_DIR}/id_rsa" /root/.ssh/id_rsa
+    cp -f "${SSH_SECRET_DIR}/id_rsa.pub" /root/.ssh/id_rsa.pub
+    cp -f "${SSH_SECRET_DIR}/id_rsa.pub" /root/.ssh/authorized_keys
+    chmod 700 /root/.ssh
+    chmod 600 /root/.ssh/id_rsa
+    chmod 644 /root/.ssh/id_rsa.pub /root/.ssh/authorized_keys
+    cat > /root/.ssh/config <<EOF
+    Host *
+        StrictHostKeyChecking no
+        UserKnownHostsFile /dev/null
+        ConnectTimeout 15
+        ServerAliveInterval 30
+        ServerAliveCountMax 5
+        Port ${BENCH_SSH_PORT}
+    EOF
+    chmod 600 /root/.ssh/config
+
+    # 3. Configure and start sshd on dedicated port
+    ssh-keygen -A >/dev/null 2>&1 || true
+    chmod 600 /etc/ssh/*_key 2>/dev/null || true
+    chmod 644 /etc/ssh/*_key.pub 2>/dev/null || true
+
+    SSHD_CFG="/etc/ssh/sshd_config_bench"
+    cat > "${SSHD_CFG}" <<EOF
+    Port ${BENCH_SSH_PORT}
+    AddressFamily inet
+    ListenAddress 0.0.0.0
+    PermitRootLogin yes
+    PubkeyAuthentication yes
+    PasswordAuthentication no
+    AuthorizedKeysFile /root/.ssh/authorized_keys
+    StrictModes no
+    PidFile /run/sshd_bench.pid
+    Subsystem sftp /usr/lib/openssh/sftp-server
+    UsePAM no
+    EOF
+
+    # Write a clean profile env script so non-interactive SSH sessions inherit CANN/MPI/URMA paths
+    cat > /etc/bench_env.sh <<EOF
+    export INSTALL_DIR=${INSTALL_DIR}
+    export PATH=/usr/local/openmpi/bin:/usr/local/Ascend/driver/tools:/usr/local/Ascend/toolbox/latest/Ascend-DMI/bin:\${INSTALL_DIR}/bin:/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/dcmi:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64:\${INSTALL_DIR}/lib64:/usr/lib64:/opt/npu-support:\${LD_LIBRARY_PATH:-}
+    if [ -f \${INSTALL_DIR}/set_env.sh ]; then source \${INSTALL_DIR}/set_env.sh >/dev/null 2>&1 || true; fi
+    export ASCEND_HOME_PATH=\${INSTALL_DIR}
+    EOF
+    if ! grep -q "source /etc/bench_env.sh" /root/.bashrc 2>/dev/null; then
+      echo "source /etc/bench_env.sh" >> /root/.bashrc
+    fi
+
+    pkill -f "sshd_config_bench" 2>/dev/null || true
+    sleep 1
+    /usr/sbin/sshd -f "${SSHD_CFG}" -E "${BENCH_WORK_DIR}/sshd.log"
+    for i in $(seq 1 10); do
+      if ss -tln 2>/dev/null | grep -qE "0\.0\.0\.0:${BENCH_SSH_PORT}\b"; then
+        log "sshd listening on 0.0.0.0:${BENCH_SSH_PORT}"
+        break
+      fi
+      sleep 1
+    done
+
+    # 4. System tuning (best effort)
+    sysctl -w net.ipv4.ip_local_reserved_ports="38887-38999,60000-60500" >/dev/null 2>&1 || true
+    ulimit -n 1048576 >/dev/null 2>&1 || true
+    ulimit -l unlimited >/dev/null 2>&1 || true
+
+    # 5. Prepare /etc/hccl_rootinfo.json
+    if [ "${ROCE_SWITCH}" = "true" ]; then
+      SRC_RI="/etc/hccl_rootinfo.json.host"
+      [ -s "${SRC_RI}" ] || SRC_RI="/etc/hccl_rootinfo.json"
+      if [ -s "${SRC_RI}" ]; then
+        log "Generating RoCE rootinfo from ${SRC_RI}"
+        jq 'del(.rank_list[].level_list[] | select(.net_layer == 1))' "${SRC_RI}" > /tmp/hccl_rootinfo_roce.json
+        if [ -w /etc/hccl_rootinfo.json ] && ! [ "${SRC_RI}" -ef /etc/hccl_rootinfo.json ]; then
+          cp -f /tmp/hccl_rootinfo_roce.json /etc/hccl_rootinfo.json || true
+        fi
+      fi
+    elif [ -s /etc/hccl_rootinfo.json ]; then
+      log "Using existing /etc/hccl_rootinfo.json"
+    elif command -v mindcluster-tools >/dev/null 2>&1; then
+      log "Generating /etc/hccl_rootinfo.json via mindcluster-tools"
+      if ! mindcluster-tools rootinfo --output /etc/hccl_rootinfo.json > "${BENCH_WORK_DIR}/rootinfo.log" 2>&1; then
+        log "WARN: mindcluster-tools failed, falling back to /etc/hccl_rootinfo.json.host if available"
+        if [ -s /etc/hccl_rootinfo.json.host ] && ! [ /etc/hccl_rootinfo.json.host -ef /etc/hccl_rootinfo.json ]; then
+          cp -f /etc/hccl_rootinfo.json.host /etc/hccl_rootinfo.json || true
+        fi
+      fi
+    elif [ -s /etc/hccl_rootinfo.json.host ] && ! [ /etc/hccl_rootinfo.json.host -ef /etc/hccl_rootinfo.json ]; then
+      cp -f /etc/hccl_rootinfo.json.host /etc/hccl_rootinfo.json || true
+    fi
+
+    source /etc/bench_env.sh
+
+    # 6. Build hccl_test (via /opt/by.sh) + custom sendrecv_test
+    HCCL_BUILD_OK="skipped"
+    SENDRECV_OK="skipped"
+    if [ "${BENCH_BUILD_HCCL}" = "true" ]; then
+      log "Building hccl_test via /opt/by.sh ..."
+      HCCL_DIR="${INSTALL_DIR}/tools/hccl_test"
+      if bash /opt/by.sh > "${BENCH_WORK_DIR}/hccl_build.log" 2>&1; then
+        HCCL_BUILD_OK="ok"
+        log "hccl_test built successfully."
+      else
+        HCCL_BUILD_OK="failed"
+        log "ERROR: /opt/by.sh failed, check ${BENCH_WORK_DIR}/hccl_build.log"
+        tail -n 30 "${BENCH_WORK_DIR}/hccl_build.log" || true
+      fi
+
+      if [ -f "${SCRIPTS_DIR}/hccl_sendrecv_rootinfo_test.h" ] && [ -f "${SCRIPTS_DIR}/hccl_sendrecv_rootinfo_test.cc" ]; then
+        log "Building sendrecv_test ..."
+        cp -f "${SCRIPTS_DIR}/hccl_sendrecv_rootinfo_test.h" "${HCCL_DIR}/opbase_test/"
+        cp -f "${SCRIPTS_DIR}/hccl_sendrecv_rootinfo_test.cc" "${HCCL_DIR}/opbase_test/"
+        (
+          cd "${HCCL_DIR}"
+          mkdir -p bin
+          g++ -std=c++11 -Werror -fstack-protector-strong -fPIE -pie -O2 -s \
+            -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -Wl,--copy-dt-needed-entries \
+            ./common/src/*.cc ./opbase_test/hccl_sendrecv_rootinfo_test.cc \
+            -I./common/src -I./opbase_test -I"${INSTALL_DIR}/include" -I/usr/local/openmpi/include \
+            -o bin/sendrecv_test \
+            -L"${INSTALL_DIR}/lib64" -lhccl -lhcomm -lacl_rt -lmsprofiler \
+            -L/usr/local/openmpi/lib -lmpi
+        ) > "${BENCH_WORK_DIR}/sendrecv_build.log" 2>&1 && SENDRECV_OK="ok" || {
+          SENDRECV_OK="failed"
+          log "ERROR: sendrecv_test build failed, check ${BENCH_WORK_DIR}/sendrecv_build.log"
+          cat "${BENCH_WORK_DIR}/sendrecv_build.log" || true
+        }
+        log "sendrecv_test build status: ${SENDRECV_OK}"
+      fi
+    fi
+
+    # 7. Build hixl_comm_bench & replace CANN libcann_hixl.so
+    HIXL_BUILD_OK="skipped"
+    HIXL_SO_REPLACED="false"
+    HIXL_SO_SHA=""
+    HIXL_SO_LDD=""
+    HIXL_BIN="/opt/hixl_benchmark/hixl_benchmark_20261121/hixl/build/benchmarks/comm_benchmark/hixl_comm_bench"
+    if [ "${BENCH_BUILD_HIXL}" = "true" ]; then
+      if [ -x "${HIXL_BIN}" ]; then
+        HIXL_BUILD_OK="ok"
+        log "hixl_comm_bench already exists."
+      else
+        log "Building hixl_comm_bench ..."
+        (
+          cd /opt/hixl_benchmark/hixl_benchmark_20261121/hixl
+          export LD_LIBRARY_PATH=/usr/lib64:${LD_LIBRARY_PATH:-}
+          bash build.sh --cann_3rd_lib_path=/opt/hixl_benchmark/hixl_benchmark_20261121/hixl_source --examples
+        ) > "${BENCH_WORK_DIR}/hixl_build.log" 2>&1 && [ -x "${HIXL_BIN}" ] && HIXL_BUILD_OK="ok" || {
+          HIXL_BUILD_OK="failed"
+          log "ERROR: hixl_comm_bench build failed, check ${BENCH_WORK_DIR}/hixl_build.log"
+          tail -n 30 "${BENCH_WORK_DIR}/hixl_build.log" || true
+        }
+        log "hixl_comm_bench build status: ${HIXL_BUILD_OK}"
+      fi
+
+      HIXL_SO="$(find /opt/hixl_benchmark -path '*/hixl/build/src/hixl/libcann_hixl.so' 2>/dev/null | head -n 1 || true)"
+      if [ -n "${HIXL_SO}" ] && [ -f "${HIXL_SO}" ]; then
+        NEW_SHA="$(sha256sum "${HIXL_SO}" | awk '{print $1}')"
+        HIXL_SO_SHA="${NEW_SHA}"
+        REPLACED_ANY=0
+        for dst in /usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64/libcann_hixl.so /usr/local/Ascend/cann-*/aarch64-linux/lib64/libcann_hixl.so "${INSTALL_DIR}/aarch64-linux/lib64/libcann_hixl.so" "${INSTALL_DIR}/lib64/libcann_hixl.so"; do
+          [ -e "${dst}" ] || continue
+          if [ "${HIXL_SO}" -ef "${dst}" ]; then
+            REPLACED_ANY=1
+            continue
+          fi
+          DST_SHA="$(sha256sum "${dst}" | awk '{print $1}')"
+          if [ "${DST_SHA}" != "${NEW_SHA}" ]; then
+            cp -f "${HIXL_SO}" "${dst}"
+            log "Replaced ${dst} with ${HIXL_SO} (sha256=${NEW_SHA})"
+          fi
+          REPLACED_ANY=1
+        done
+        if [ "${REPLACED_ANY}" = "1" ]; then
+          HIXL_SO_REPLACED="true"
+        fi
+        HIXL_SO_DIR="$(dirname "${HIXL_SO}")"
+        if ! grep -qF "${HIXL_SO_DIR}" /etc/bench_env.sh 2>/dev/null; then
+          echo "export LD_LIBRARY_PATH=${HIXL_SO_DIR}:\${LD_LIBRARY_PATH:-}" >> /etc/bench_env.sh
+        fi
+        source /etc/bench_env.sh
+        if [ -x "${HIXL_BIN}" ]; then
+          HIXL_SO_LDD="$(ldd "${HIXL_BIN}" 2>/dev/null | awk '/libcann_hixl\.so/{print $3; exit}' || true)"
+        fi
+        log "libcann_hixl.so active: ${HIXL_SO} (replaced=${HIXL_SO_REPLACED}, sha256=${NEW_SHA})"
+        log "ldd libcann_hixl.so => ${HIXL_SO_LDD}"
+      else
+        log "WARN: newly built libcann_hixl.so not found under /opt/hixl_benchmark"
+      fi
+    fi
+
+    # 8. Detect default interface & IP + CPU/NUMA topology
+    DEF_IF="$(ip route | awk '/^default/ && !seen {print $5; seen=1}')"
+    DEF_IP="$(ip -4 addr show "${DEF_IF}" | awk '/inet / && !seen {sub(/\/.*/, "", $2); print $2; seen=1}')"
+    NUMACTL_AVAIL="false"
+    command -v numactl >/dev/null 2>&1 && NUMACTL_AVAIL="true"
+
+    NPU_TOPO_FILE="${BENCH_WORK_DIR}/npu_topo.txt"
+    NUMA_INFO_FILE="${BENCH_WORK_DIR}/numa_info.txt"
+    rm -f "${NPU_TOPO_FILE}" "${NUMA_INFO_FILE}"
+    npu-smi info -t topo > "${NPU_TOPO_FILE}" 2>/dev/null || true
+    if [ "${NUMACTL_AVAIL}" = "true" ]; then
+      numactl --hardware > "${NUMA_INFO_FILE}" 2>/dev/null || true
+    fi
+    if [ ! -s "${NUMA_INFO_FILE}" ]; then
+      for d in /sys/devices/system/node/node[0-9]*; do
+        [ -f "${d}/cpulist" ] && echo "$(basename "${d}"):$(cat "${d}/cpulist")" >> "${NUMA_INFO_FILE}"
+      done
+    fi
+    NPU_TOPO_JSON="$(NPU_TOPO_FILE="${NPU_TOPO_FILE}" NUMA_INFO_FILE="${NUMA_INFO_FILE}" python3 - <<'PY' 2>/dev/null || echo '{}'
+    import json, os, re
+
+    def expand(spec):
+        out = set()
+        s = (spec or "").strip()
+        if not s or s.upper() == "NA":
+            return out
+        for tok in re.split(r"[\s,]+", s):
+            if not tok:
+                continue
+            if "-" in tok:
+                a, b = tok.split("-", 1)
+                if a.isdigit() and b.isdigit() and int(a) <= int(b):
+                    out.update(range(int(a), int(b) + 1))
+            elif tok.isdigit():
+                out.add(int(tok))
+        return out
+
+    numa_map = {}
+    numa_file = os.environ.get("NUMA_INFO_FILE", "")
+    if numa_file and os.path.isfile(numa_file):
+        with open(numa_file, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                line = raw.strip()
+                m = re.match(r"^node\s+(\d+)\s+cpus:\s*(.*)$", line, re.I) or re.match(r"^node(\d+)\s*:\s*(.*)$", line, re.I)
+                if m:
+                    cs = expand(m.group(2))
+                    if cs:
+                        numa_map[int(m.group(1))] = cs
+
+    res = {}
+    topo_file = os.environ.get("NPU_TOPO_FILE", "")
+    if topo_file and os.path.isfile(topo_file):
+        with open(topo_file, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                line = raw.strip()
+                m = re.match(r"^NPU(\d+)\s+", line, re.I)
+                if not m:
+                    continue
+                toks = line.split()
+                if len(toks) < 2:
+                    continue
+                aff = toks[-1].strip()
+                if not re.match(r"^[0-9][0-9,\-]*$", aff):
+                    continue
+                ac = expand(aff)
+                if not ac:
+                    continue
+                nns = [str(nid) for nid in sorted(numa_map) if ac & numa_map[nid]]
+                res[str(int(m.group(1)))] = {"cpu_affinity": aff, "numa_nodes": ",".join(nns)}
+    print(json.dumps(res, separators=(",", ":")))
+    PY
+    )"
+    [ -n "${NPU_TOPO_JSON}" ] || NPU_TOPO_JSON="{}"
+
+    cat > /tmp/worker_ready <<EOF
+    {
+      "hostname": "$(hostname)",
+      "default_iface": "${DEF_IF}",
+      "ip": "${DEF_IP}",
+      "ssh_port": ${BENCH_SSH_PORT},
+      "hccl_build": "${HCCL_BUILD_OK}",
+      "sendrecv_build": "${SENDRECV_OK}",
+      "hixl_build": "${HIXL_BUILD_OK}",
+      "hixl_so_replaced": ${HIXL_SO_REPLACED},
+      "hixl_so_sha256": "${HIXL_SO_SHA}",
+      "hixl_so_ldd": "${HIXL_SO_LDD}",
+      "numactl": ${NUMACTL_AVAIL},
+      "npu_topo": ${NPU_TOPO_JSON},
+      "ready_time": "$(date -Iseconds)"
+    }
+    EOF
+
+    log "Worker READY: $(cat /tmp/worker_ready)"
+    exec sleep infinity
+  hccl_sendrecv_rootinfo_test.h: |
+    #ifndef __HCCL_SENDRECV_ROOTINFO_TEST_H_
+    #define __HCCL_SENDRECV_ROOTINFO_TEST_H_
+    #include "hccl_test_common.h"
+    #include "mpi.h"
+    #include "hccl_check_common.h"
+    #include "hccl_opbase_rootinfo_base.h"
+
+    namespace hccl {
+    class HcclOpBaseSendRecvTest : public HcclOpBaseTest {
+    public:
+        HcclOpBaseSendRecvTest();
+        virtual ~HcclOpBaseSendRecvTest();
+        virtual int hccl_op_base_test() override;
+        void is_data_overflow() override;
+
+    protected:
+        size_t init_malloc_Ksize_by_data() override;
+        void init_send_recv_size_by_data(size_t& send_bytes, size_t& recv_bytes) override;
+
+    private:
+        int init_buf_val() override;
+        int check_buf_result() override;
+        int run_sendrecv_once(uint32_t peer_rank, bool use_p2p_fallback);
+        void cal_execution_time(float time);
+    };
+    } // namespace hccl
+    #endif
+  hccl_sendrecv_rootinfo_test.cc: |
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <unistd.h>
+    #include <cstdint>
+    #include <hccl/hccl.h>
+    #include <hccl/hccl_types.h>
+    #include "hccl_sendrecv_rootinfo_test.h"
+    #include "hccl_opbase_rootinfo_base.h"
+    #include "hccl_check_buf_init.h"
+
+    using namespace hccl;
+
+    HcclTest* hccl::init_opbase_ptr(HcclTest* opbase)
+    {
+        opbase = new HcclOpBaseSendRecvTest();
+        return opbase;
+    }
+
+    void hccl::delete_opbase_ptr(HcclTest*& opbase)
+    {
+        delete opbase;
+        opbase = nullptr;
+    }
+
+    namespace hccl {
+
+    HcclOpBaseSendRecvTest::HcclOpBaseSendRecvTest() : HcclOpBaseTest()
+    {
+        host_buf = nullptr;
+        recv_buff_temp = nullptr;
+        check_buf = nullptr;
+        send_buff = nullptr;
+        recv_buff = nullptr;
+    }
+
+    HcclOpBaseSendRecvTest::~HcclOpBaseSendRecvTest() {}
+
+    int HcclOpBaseSendRecvTest::init_buf_val()
+    {
+        ACLCHECK(aclrtMallocHost((void**)&check_buf, malloc_kSize));
+        hccl_host_buf_init((char*)check_buf, data->count, dtype, val);
+        return 0;
+    }
+
+    int HcclOpBaseSendRecvTest::check_buf_result()
+    {
+        ACLCHECK(aclrtMallocHost((void**)&recv_buff_temp, malloc_kSize));
+        ACLCHECK(
+            aclrtMemcpy((void*)recv_buff_temp, malloc_kSize, (void*)recv_buff, malloc_kSize, ACL_MEMCPY_DEVICE_TO_HOST));
+
+        int ret = 0;
+        switch (dtype) {
+            case HCCL_DATA_TYPE_FP32:
+                ret = check_buf_result_float((char*)recv_buff_temp, (char*)check_buf, data->count, check);
+                break;
+            case HCCL_DATA_TYPE_INT8:
+            case HCCL_DATA_TYPE_UINT8:
+            case HCCL_DATA_TYPE_HIF8:
+            case HCCL_DATA_TYPE_FP8E4M3:
+            case HCCL_DATA_TYPE_FP8E5M2:
+            case HCCL_DATA_TYPE_FP8E8M0:
+                ret = check_buf_result_int8((char*)recv_buff_temp, (char*)check_buf, data->count, check);
+                break;
+            case HCCL_DATA_TYPE_INT32:
+            case HCCL_DATA_TYPE_UINT32:
+                ret = check_buf_result_int32((char*)recv_buff_temp, (char*)check_buf, data->count, check);
+                break;
+            case HCCL_DATA_TYPE_FP16:
+            case HCCL_DATA_TYPE_INT16:
+            case HCCL_DATA_TYPE_UINT16:
+            case HCCL_DATA_TYPE_BFP16:
+                ret = check_buf_result_half((char*)recv_buff_temp, (char*)check_buf, data->count, check);
+                break;
+            case HCCL_DATA_TYPE_INT64:
+            case HCCL_DATA_TYPE_UINT64:
+            case HCCL_DATA_TYPE_FP64:
+                ret = check_buf_result_int64((char*)recv_buff_temp, (char*)check_buf, data->count, check);
+                break;
+            default:
+                ret++;
+                printf("no match datatype\n");
+                break;
+        }
+        if (ret != 0) {
+            check_err++;
+        }
+        return 0;
+    }
+
+    void HcclOpBaseSendRecvTest::cal_execution_time(float time)
+    {
+        double total_time_us = time * 1000.0;
+        double average_time_us = total_time_us / iters;
+        double algorithm_bandwith_GBytes_s = malloc_kSize / average_time_us * B_US_TO_GB_S;
+        print_execution_time(average_time_us, algorithm_bandwith_GBytes_s);
+    }
+
+    size_t HcclOpBaseSendRecvTest::init_malloc_Ksize_by_data()
+    {
+        return data->count * data->type_size;
+    }
+
+    void HcclOpBaseSendRecvTest::init_send_recv_size_by_data(size_t& send_bytes, size_t& recv_bytes)
+    {
+        send_bytes = malloc_kSize;
+        recv_bytes = malloc_kSize;
+    }
+
+    int HcclOpBaseSendRecvTest::run_sendrecv_once(uint32_t peer_rank, bool use_p2p_fallback)
+    {
+        if (!use_p2p_fallback) {
+            HcclSendRecvItem items[2];
+            items[0].sendRecvType = HCCL_SEND;
+            items[0].buf = (void*)send_buff;
+            items[0].count = data->count;
+            items[0].dataType = (HcclDataType)dtype;
+            items[0].remoteRank = peer_rank;
+
+            items[1].sendRecvType = HCCL_RECV;
+            items[1].buf = (void*)recv_buff;
+            items[1].count = data->count;
+            items[1].dataType = (HcclDataType)dtype;
+            items[1].remoteRank = peer_rank;
+
+            HCCLCHECK(HcclBatchSendRecv(items, 2, hccl_comm, stream));
+        } else {
+            if ((int)rank_id < (int)peer_rank) {
+                HCCLCHECK(HcclSend((void*)send_buff, data->count, (HcclDataType)dtype, peer_rank, hccl_comm, stream));
+                HCCLCHECK(HcclRecv((void*)recv_buff, data->count, (HcclDataType)dtype, peer_rank, hccl_comm, stream));
+            } else {
+                HCCLCHECK(HcclRecv((void*)recv_buff, data->count, (HcclDataType)dtype, peer_rank, hccl_comm, stream));
+                HCCLCHECK(HcclSend((void*)send_buff, data->count, (HcclDataType)dtype, peer_rank, hccl_comm, stream));
+            }
+        }
+        return 0;
+    }
+
+    int HcclOpBaseSendRecvTest::hccl_op_base_test()
+    {
+        if (rank_size < 2 || (rank_size % 2) != 0) {
+            if (rank_id == root_rank) {
+                printf("Error: sendrecv_test requires an even rank_size >= 2, got %d\n", rank_size);
+            }
+            return -1;
+        }
+
+        is_data_overflow();
+
+        uint32_t peer_rank = static_cast<uint32_t>((rank_id + (rank_size / 2)) % rank_size);
+        const char* mode_env = getenv("HCCL_SENDRECV_MODE");
+        bool use_p2p = (mode_env != nullptr && strcmp(mode_env, "p2p") == 0);
+
+        ACLCHECK(aclrtMallocHost((void**)&host_buf, malloc_kSize));
+        hccl_host_buf_init((char*)host_buf, data->count, dtype, val);
+        ACLCHECK(aclrtMemcpy((void*)send_buff, malloc_kSize, (void*)host_buf, malloc_kSize, ACL_MEMCPY_HOST_TO_DEVICE));
+
+        if (check >= 1) {
+            ACLCHECK(init_buf_val());
+        }
+
+        ACLCHECK(start_profile_device_time_if_needed(16 * 1024 * 1024));
+
+        for (int j = 0; j < warmup_iters; ++j) {
+            if (run_sendrecv_once(peer_rank, use_p2p) != 0) {
+                return -1;
+            }
+        }
+
+        ACLCHECK(aclrtRecordEvent(start_event, stream));
+        for (int i = 0; i < iters; ++i) {
+            if (run_sendrecv_once(peer_rank, use_p2p) != 0) {
+                return -1;
+            }
+        }
+        ACLCHECK(aclrtRecordEvent(end_event, stream));
+        ACLCHECK(end_profile_device_time_if_needed(16 * 1024 * 1024));
+        ACLCHECK(aclrtSynchronizeStream(stream));
+
+        float time = 0.0f;
+        ACLCHECK(aclrtEventElapsedTime(&time, start_event, end_event));
+
+        if (check >= 1) {
+            if (iters || warmup_iters) {
+                ACLCHECK(aclrtMemset((void*)recv_buff, malloc_kSize, 0, malloc_kSize));
+                if (run_sendrecv_once(peer_rank, use_p2p) != 0) {
+                    return -1;
+                }
+                ACLCHECK(aclrtSynchronizeStream(stream));
+            }
+            ACLCHECK(check_buf_result());
+        }
+
+        cal_execution_time(time);
+        return 0;
+    }
+
+    void HcclOpBaseSendRecvTest::is_data_overflow()
+    {
+        return;
+    }
+
+    } // namespace hccl
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ascend950dt-bench-coordinator
+  namespace: default
+  labels:
+    app: ascend950dt-stress-bench
+    role: coordinator
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: ascend950dt-stress-bench
+        role: coordinator
+    spec:
+      serviceAccountName: ascend950dt-bench-sa
+      restartPolicy: Never
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: coordinator
+        image: swr.cn-north-12.myhuaweicloud.com/modelarts-ascend-brain/modelarts-brain-diagnosis-a5:20261123093145
+        imagePullPolicy: IfNotPresent
+        command:
+        - python3
+        - /etc/bench-scripts/coordinator.py
+        env:
+        - name: BENCH_CONFIG_PATH
+          value: /etc/bench-config/config.yaml
+        volumeMounts:
+        - name: bench-config
+          mountPath: /etc/bench-config
+          readOnly: true
+        - name: bench-scripts
+          mountPath: /etc/bench-scripts
+          readOnly: true
+        - name: shared-output
+          mountPath: /mnt/sfs_turbo/yace-reports
+      volumes:
+      - name: bench-config
+        configMap:
+          name: ascend950dt-bench-config
+      - name: bench-scripts
+        configMap:
+          name: ascend950dt-bench-scripts
+          defaultMode: 493
+      - name: shared-output
+        hostPath:
+          path: /mnt/sfs_turbo/yace-reports
+          type: DirectoryOrCreate
+      imagePullSecrets:
+      - name: default-secret
